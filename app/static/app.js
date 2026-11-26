@@ -47,6 +47,14 @@ function syncNavigation() {
 }
 
 function show(next, id = null) {
+  if (next !== "meeting" || selected !== id) {
+    const audio = byId("meeting-audio");
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+    delete audio.dataset.version;
+    byId("audio-panel").hidden = true;
+  }
   page = next;
   selected = id;
   navigation++;
@@ -105,22 +113,46 @@ async function refreshList() {
   syncNavigation();
 }
 
+function formatCost(cost) {
+  const units = BigInt(cost.units);
+  const kopecks = (units + 500000n) / 1000000n;
+  const rubles = kopecks / 100n;
+  const pennies = String(kopecks % 100n).padStart(2, "0");
+  return rubles.toLocaleString("ru-RU") + "," + pennies + " ₽" +
+    (cost.unknown ? " · есть запросы без стоимости" : "");
+}
+
 async function refreshMeeting(id) {
   const request = ++meetingRequest;
   const meeting = await api("meetings/" + id);
   if (selected !== id || request !== meetingRequest) return;
   byId("meeting-title").textContent = meeting.title;
+  byId("meeting-cost").textContent = "Стоимость встречи  " + formatCost(meeting.cost);
   const status = byId("meeting-status");
   const label = meeting.error ? "Ошибка · " + meeting.error : statusLabels[meeting.status];
   if (status.textContent !== label) status.textContent = label;
   status.classList.toggle("error", meeting.status === "error");
+  byId("replace-drop").hidden = meeting.status !== "ready";
+  const audio = byId("meeting-audio");
+  byId("audio-panel").hidden = !meeting.audio_version;
+  if (meeting.audio_version && audio.dataset.version !== meeting.audio_version) {
+    audio.src = "/api/meetings/" + id + "/audio?v=" + encodeURIComponent(meeting.audio_version);
+    audio.dataset.version = meeting.audio_version;
+    audio.load();
+  } else if (!meeting.audio_version && audio.hasAttribute("src")) {
+    audio.pause();
+    audio.removeAttribute("src");
+    delete audio.dataset.version;
+    audio.load();
+  }
   byId("summary-panel").hidden = !meeting.summary;
   byId("transcript-panel").hidden = meeting.transcript === null;
   byId("transcript-download").hidden = meeting.status !== "ready";
   if (byId("transcript").textContent !== meeting.transcript) {
     byId("transcript").textContent = meeting.transcript || "";
   }
-  if (meeting.summary && byId("summary").dataset.rendered !== id) {
+  const summaryKey = JSON.stringify(meeting.summary);
+  if (meeting.summary && byId("summary").dataset.rendered !== summaryKey) {
     const nodes = Object.entries(summaryLabels).flatMap(([key, label]) => {
       const heading = document.createElement("h3");
       heading.textContent = label;
@@ -139,7 +171,7 @@ async function refreshMeeting(id) {
       return [heading, content];
     });
     byId("summary").replaceChildren(...nodes);
-    byId("summary").dataset.rendered = id;
+    byId("summary").dataset.rendered = summaryKey;
   }
   byId("summary-download").href = "/api/meetings/" + id + "/export/md";
   byId("transcript-download").href = "/api/meetings/" + id + "/export/txt";
@@ -163,17 +195,19 @@ async function updateMeeting(id) {
   if (status && selected === id) activeMeeting = !["ready", "error"].includes(status);
 }
 
-async function upload(event) {
-  const input = event.currentTarget;
-  const file = input.files[0];
+async function upload(file, input, replacementId = null) {
   if (!file || uploading) return;
+  if (replacementId && !window.confirm("Заменить запись и заново обработать встречу?")) {
+    input.value = "";
+    return;
+  }
   const format = file.name.split(".").pop()?.toLowerCase();
   const origin = navigation;
   uploading = input.disabled = true;
-  notice("Загрузка видео…");
+  notice("Загрузка файла…");
   try {
-    if (!["mp4", "webm"].includes(format)) throw new Error("Выберите файл MP4 или WebM.");
-    const result = await api("meetings?format=" + format, {
+    if (!["mp4", "webm", "mp3", "wav", "m4a", "flac", "ogg"].includes(format)) throw new Error("Выберите аудио- или видеофайл поддерживаемого формата.");
+    const result = await api((replacementId ? "meetings/" + replacementId + "/video" : "meetings") + "?format=" + format, {
       method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
     });
     if (navigation === origin) await openMeeting(result.id);
@@ -192,6 +226,7 @@ function fillForm(name, form, values) {
   }
   if (name === "settings") {
     form.elements.api_key.value = "";
+    byId("total-cost").textContent = formatCost(values.cost);
     byId("key-status").textContent = values.has_api_key
       ? "Ключ сохранён. Заполните поле, чтобы заменить его." : "Ключ ещё не указан.";
   }
@@ -206,6 +241,7 @@ async function openForm(name) {
   if (navigation !== origin) return;
   fillForm(name, form, values);
   form.hidden = false;
+  if (name === "settings") await refreshLogs();
 }
 
 for (const name of ["prompts", "settings"]) {
@@ -231,7 +267,21 @@ for (const name of ["prompts", "settings"]) {
   });
 }
 byId("new-meeting").addEventListener("click", () => { show("meetings"); byId("video").focus(); });
-byId("video").addEventListener("change", (event) => upload(event).catch(report));
+for (const [zoneId, inputId, replacement] of [
+  ["new-drop", "video", false], ["replace-drop", "replacement-video", true],
+]) {
+  const zone = byId(zoneId);
+  const input = byId(inputId);
+  const submit = (file) => upload(file, input, replacement ? selected : null).catch(report);
+  input.addEventListener("change", () => submit(input.files[0]));
+  zone.addEventListener("dragover", (event) => { event.preventDefault(); zone.classList.add("drag-over"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("drag-over"));
+  zone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    zone.classList.remove("drag-over");
+    submit(event.dataTransfer.files[0]);
+  });
+}
 for (const button of document.querySelectorAll("[data-page]")) {
   button.addEventListener("click", () => {
     const next = button.dataset.page;
@@ -252,3 +302,25 @@ setInterval(async () => {
     polling = false;
   }
 }, 1500);
+
+byId("check-connection").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const status = byId("connection-status");
+  const key = byId("settings").querySelector('[name="api_key"]').value.trim();
+  button.disabled = true;
+  status.textContent = "Проверка подключения…";
+  try {
+    const result = await api("settings/check", jsonOptions("POST", { api_key: key || null }));
+    status.textContent = result.message;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+async function refreshLogs() {
+  const result = await api("logs");
+  byId("logs").textContent = result.text || "Записей пока нет.";
+}
+byId("refresh-logs").addEventListener("click", () => refreshLogs().catch(report));

@@ -1,4 +1,7 @@
 import logging
+from logging.handlers import RotatingFileHandler
+
+import httpx
 import os
 import re
 from contextlib import asynccontextmanager
@@ -20,7 +23,6 @@ from .store import Store
 
 logger = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
-MAX_UPLOAD = 256 * 1024 * 1024
 SUMMARY_SECTIONS = {
     "content": "Содержание встречи",
     "decisions": "Принятые решения",
@@ -41,6 +43,10 @@ class Settings(Form):
     summary_model: str = Field(min_length=1, max_length=200)
 
 
+class ConnectionCheck(Form):
+    api_key: str | None = Field(default=None, max_length=1024)
+
+
 class Prompts(Form):
     summary_prompt: str = Field(min_length=1, max_length=16000)
     review_prompt: str = Field(min_length=1, max_length=16000)
@@ -58,14 +64,24 @@ def create_app(data_dir: Path):
     async def lifespan(app):
         media.mkdir(parents=True, exist_ok=True)
         store.initialize()
-        for pattern in ("*.mp4", "*.webm"):
-            for video in media.glob(pattern):
-                video.unlink()
-        for audio in media.glob("*.mp3"):
-            meeting = store.get(audio.stem)
-            if not meeting or meeting["audio"] != audio.name:
-                audio.unlink()
-        yield
+        log_path = data_dir / "application.log"
+        handler = RotatingFileHandler(log_path, maxBytes=1024 * 1024, backupCount=3, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        app_logger = logging.getLogger("app")
+        app_logger.addHandler(handler)
+        app_logger.setLevel(logging.INFO)
+        logger.info("Приложение запущено")
+        for suffix in ("mp4", "webm", "mp3", "wav", "m4a", "flac", "ogg"):
+            for file in media.glob("*." + suffix):
+                meeting = store.get(file.stem.split("_")[0])
+                if not meeting or meeting["audio"] != file.name:
+                    file.unlink()
+        try:
+            yield
+        finally:
+            logger.info("Приложение остановлено")
+            app_logger.removeHandler(handler)
+            handler.close()
 
     app = FastAPI(lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -90,12 +106,42 @@ def create_app(data_dir: Path):
     def settings():
         config = store.config()
         values = {key: config[key] for key in Settings.model_fields if key != "api_key"}
-        return {**values, "has_api_key": bool(config["api_key"])}
+        return {**values, "has_api_key": bool(config["api_key"]), "cost": store.costs()}
 
     @app.put("/api/settings")
     def save_settings(payload: Settings):
         store.save_config(payload.model_dump(exclude_none=True))
         return settings()
+
+    @app.post("/api/settings/check")
+    def check_connection(payload: ConnectionCheck):
+        key = payload.api_key or store.config()["api_key"]
+        if not key:
+            raise HTTPException(400, "Укажите API-ключ.")
+        try:
+            response = httpx.get("https://polza.ai/api/v2/balance",
+                                 headers={"Authorization": "Bearer " + key}, timeout=15)
+        except httpx.RequestError:
+            logger.warning("Проверка Polza.ai: соединение не установлено")
+            raise HTTPException(502, "Не удалось подключиться к Polza.ai.")
+        if response.status_code in (401, 403):
+            logger.warning("Проверка Polza.ai: ключ отклонён, HTTP %s", response.status_code)
+            raise HTTPException(400, "Polza.ai отклонил ключ или доступ к балансу.")
+        if response.status_code != 200:
+            logger.warning("Проверка Polza.ai: HTTP %s", response.status_code)
+            raise HTTPException(502, f"Polza.ai вернул HTTP {response.status_code}.")
+        logger.info("Проверка Polza.ai: подключение успешно")
+        return {"message": "Подключение к Polza.ai успешно."}
+
+    @app.get("/api/logs")
+    def logs():
+        path = data_dir / "application.log"
+        if not path.exists():
+            return {"text": ""}
+        with path.open("rb") as stream:
+            stream.seek(0, 2)
+            stream.seek(max(0, stream.tell() - 100000))
+            return {"text": stream.read().decode("utf-8", errors="replace")}
 
     @app.get("/api/prompts")
     def prompts():
@@ -112,25 +158,28 @@ def create_app(data_dir: Path):
         return store.list()
 
     @app.post("/api/meetings", status_code=202)
-    async def upload(request: Request, tasks: BackgroundTasks, format: Literal["mp4", "webm"]):
+    @app.post("/api/meetings/{meeting_id}/video", status_code=202)
+    async def upload(request: Request, tasks: BackgroundTasks, format: Literal["mp4", "webm", "mp3", "wav", "m4a", "flac", "ogg"],
+                     meeting_id: UUID | None = None):
         if request.headers.get("content-type") != "application/octet-stream":
-            raise HTTPException(415, "Ожидается видеофайл MP4 или WebM.")
+            raise HTTPException(415, "Ожидается аудио- или видеофайл.")
         config = await run_in_threadpool(store.config)
         if not config["api_key"]:
             raise HTTPException(409, "Укажите API-ключ Polza.ai в настройках.")
-        length = request.headers.get("content-length", "")
-        if length.isdigit() and int(length) > MAX_UPLOAD:
-            raise HTTPException(413, "Размер видео превышает 256 МиБ.")
-        meeting_id = str(uuid4())
-        video = media / f"{meeting_id}.{format}"
-        await run_in_threadpool(store.create, meeting_id)
+        replacement = meeting_id is not None
+        meeting_id = str(meeting_id or uuid4())
+        video = media / (f"{meeting_id}_{uuid4()}.{format}" if replacement else f"{meeting_id}.{format}")
+        if replacement:
+            find(meeting_id)
+            if not await run_in_threadpool(store.begin_replacement, meeting_id):
+                raise HTTPException(409, "Заменить видео можно у готовой встречи.")
+        else:
+            await run_in_threadpool(store.create, meeting_id)
         try:
             size = 0
             with video.open("xb") as stream:
                 async for chunk in request.stream():
                     size += len(chunk)
-                    if size > MAX_UPLOAD:
-                        raise HTTPException(413, "Размер видео превышает 256 МиБ.")
                     if chunk:
                         await run_in_threadpool(stream.write, chunk)
             if not size:
@@ -141,17 +190,36 @@ def create_app(data_dir: Path):
             try:
                 video.unlink(missing_ok=True)
             finally:
-                await run_in_threadpool(store.stage, meeting_id, "error", message)
+                await run_in_threadpool(store.stage, meeting_id, "ready" if replacement else "error", message)
             if isinstance(error, HTTPException):
                 raise
             raise HTTPException(400, message) from error
-        tasks.add_task(process, store, meeting_id, video, config)
+        tasks.add_task(process, store, meeting_id, video, config, replacement)
         return {"id": meeting_id}
 
     @app.get("/api/meetings/{meeting_id}")
     def meeting(meeting_id: UUID):
         result = find(str(meeting_id))
-        return {key: result[key] for key in ("id", "title", "status", "error", "transcript", "summary")}
+        return {**{key: result[key] for key in ("id", "title", "status", "error", "transcript", "summary")},
+                "audio_version": result["audio"], "cost": store.costs(str(meeting_id))}
+
+    @app.get("/api/meetings/{meeting_id}/audio")
+    def meeting_audio(meeting_id: UUID):
+        result = find(str(meeting_id))
+        filename = result["audio"]
+        if not filename:
+            raise HTTPException(404, "Аудиозапись встречи отсутствует.")
+        path = media / Path(filename).name
+        if not path.is_file():
+            logger.warning("meeting=%s audio file missing", meeting_id)
+            raise HTTPException(404, "Аудиозапись встречи отсутствует.")
+        content_type = {
+            ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+            ".flac": "audio/flac", ".ogg": "audio/ogg", ".webm": "audio/webm",
+        }.get(path.suffix)
+        if not content_type:
+            raise HTTPException(404, "Аудиозапись встречи отсутствует.")
+        return FileResponse(path, media_type=content_type, headers={"Cache-Control": "no-store"})
 
     @app.patch("/api/meetings/{meeting_id}")
     def rename(meeting_id: UUID, payload: Title):
@@ -166,6 +234,8 @@ def create_app(data_dir: Path):
         if result["status"] not in ("ready", "error"):
             raise HTTPException(409, "Дождитесь окончания обработки встречи.")
         try:
+            if result["audio"]:
+                (media / result["audio"]).unlink(missing_ok=True)
             for suffix in ("mp4", "webm", "mp3"):
                 (media / f"{key}.{suffix}").unlink(missing_ok=True)
         except OSError as error:

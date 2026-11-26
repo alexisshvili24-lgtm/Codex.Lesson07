@@ -61,3 +61,18 @@ button:hover, .button:hover, input::file-selector-button:hover { background: var
   .sidebar { position: static; min-height: auto; max-height: none; border-right: 0; border-bottom: 1px solid var(--border); padding: 1rem; }
   .meeting-list { max-height: 12rem; }
 }
+
+.logs { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; color: var(--muted); }
+
+.upload.drag-over { border-color: var(--accent); background: var(--hover); }
+
+.meeting-meta { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+#meeting-cost { text-align: right; margin-left: auto; }
+.key-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(10rem, 1fr); gap: 1rem; align-items: end; }
+.total-cost { display: grid; text-align: right; gap: .25rem; }
+.total-cost strong { font-size: 1.25rem; }
+@media (max-width: 35rem) {
+  .key-row { grid-template-columns: 1fr; }
+}
+
+#meeting-audio { display: block; width: 100%; margin-top: 1rem; }

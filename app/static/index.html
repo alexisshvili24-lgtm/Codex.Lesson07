@@ -24,17 +24,26 @@
     <p id="notice" role="status" hidden></p>
     <section id="meetings" aria-labelledby="upload-title">
       <h1 id="upload-title">Новая встреча</h1>
-      <div class="upload panel">
-        <label for="video">Выберите видео встречи</label>
-        <p id="file-hint">MP4 или WebM · 2–5 минут · до 256 МиБ</p>
-        <input id="video" type="file" accept=".mp4,.webm" aria-describedby="file-hint">
+      <div class="upload panel" id="new-drop">
+        <label for="video">Выберите или перетащите аудио или видео встречи</label>
+        <p id="file-hint">MP4, WebM, MP3, WAV, M4A, FLAC или OGG</p>
+        <input id="video" type="file" accept=".mp4,.webm,.mp3,.wav,.m4a,.flac,.ogg" aria-describedby="file-hint">
       </div>
     </section>
     <article id="meeting" hidden>
       <header class="meeting-header">
         <h1 id="meeting-title"></h1>
-        <p id="meeting-status" role="status"></p>
+        <div class="meeting-meta"><p id="meeting-status" role="status"></p><p id="meeting-cost"></p></div>
       </header>
+      <section class="upload panel" id="replace-drop" hidden>
+        <label for="replacement-video">Загрузить новое аудио или видео для этой встречи</label>
+        <p>Выберите или перетащите MP4, WebM, MP3, WAV, M4A, FLAC или OGG</p>
+        <input id="replacement-video" type="file" accept=".mp4,.webm,.mp3,.wav,.m4a,.flac,.ogg">
+      </section>
+      <section class="panel" id="audio-panel" hidden>
+        <h2>Аудиозапись встречи</h2>
+        <audio id="meeting-audio" controls preload="metadata" aria-label="Аудиозапись встречи"></audio>
+      </section>
       <section class="panel" id="summary-panel" hidden>
         <div class="section-heading"><h2>Конспект</h2><a id="summary-download" class="button">Скачать конспект</a></div>
         <div id="summary"></div>
@@ -56,13 +65,22 @@
       <h1>Настройки</h1>
       <form class="panel" autocomplete="off">
         <label>Провайдер<select name="provider"><option value="polza">Polza.ai</option></select></label>
-        <label>API-ключ<input name="api_key" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="key-status"></label>
+        <div class="key-row">
+          <label>API-ключ<input name="api_key" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="key-status"></label>
+          <div class="total-cost"><span>Всего потрачено</span><strong id="total-cost"></strong></div>
+        </div>
         <p id="key-status"></p>
+        <button type="button" id="check-connection">Проверить подключение</button>
+        <p id="connection-status" role="status"></p>
         <label>Распознавание речи<input name="stt_model" required maxlength="200"></label>
         <label>Проверка транскрипции<input name="review_model" required maxlength="200"></label>
         <label>Создание конспекта<input name="summary_model" required maxlength="200"></label>
         <button class="primary" type="submit">Сохранить настройки</button>
       </form>
+      <section class="panel">
+        <div class="section-heading"><h2>Логи приложения</h2><button type="button" id="refresh-logs">Обновить</button></div>
+        <pre id="logs" class="logs" aria-live="polite"></pre>
+      </section>
     </section>
   </main>
 </body>

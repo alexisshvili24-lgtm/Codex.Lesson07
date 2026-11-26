@@ -33,6 +33,7 @@ class LiteTests(unittest.TestCase):
     def set_key(self):
         settings = self.client.get("/api/settings").json()
         settings.pop("has_api_key")
+        settings.pop("cost")
         settings.update(api_key="test-key", stt_model="test/stt", summary_model="test/llm")
         return self.client.put("/api/settings", json=settings).json()
 
@@ -48,6 +49,7 @@ class LiteTests(unittest.TestCase):
         self.assertTrue(settings["has_api_key"])
         self.assertNotIn("api_key", settings)
         settings.pop("has_api_key")
+        settings.pop("cost")
         bad = self.client.put("/api/settings", json={**settings, "api_key": "secret" * 400})
         self.assertEqual(bad.status_code, 422)
         self.assertNotIn("secret", bad.text)
@@ -57,6 +59,113 @@ class LiteTests(unittest.TestCase):
         with TestClient(create_app(self.directory)) as restarted:
             self.assertEqual(restarted.get("/api/prompts").json(), prompts)
             self.assertEqual(restarted.get("/api/settings").json()["stt_model"], "test/stt")
+
+    def test_connection_and_logs(self):
+        self.assertEqual(self.client.post("/api/settings/check", json={}).status_code, 400)
+        with patch("app.main.httpx.get", return_value=httpx.Response(200)) as request:
+            response = self.client.post("/api/settings/check", json={"api_key": "temporary-key"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(request.call_args.kwargs["headers"]["Authorization"], "Bearer temporary-key")
+        self.assertFalse(self.client.get("/api/settings").json()["has_api_key"])
+        with patch("app.main.httpx.get", return_value=httpx.Response(401)):
+            self.assertEqual(self.client.post("/api/settings/check", json={"api_key": "wrong"}).status_code, 400)
+        logs = self.client.get("/api/logs").json()["text"]
+        self.assertIn("подключение успешно", logs)
+        self.assertIn("ключ отклонён", logs)
+        self.assertNotIn("temporary-key", logs)
+        self.assertNotIn("wrong", logs)
+
+    def test_stt_history_matching(self):
+        from datetime import datetime, timezone
+        from app.store import Store
+
+        store = Store(self.directory / "cost-test.sqlite3")
+        store.initialize()
+        audio = self.directory / "test.mp3"
+        audio.write_bytes(b"test")
+        events = []
+        mode = "unique"
+
+        def transport(request):
+            if request.method == "POST":
+                events.append("post")
+                return httpx.Response(200, json={"text": "Текст"})
+            items = []
+            if events:
+                items = [{"id": "gen1", "model": "test/stt", "requestType": "stt",
+                          "status": "completed", "cost": "1.88285953",
+                          "createdAt": datetime.now(timezone.utc).isoformat()}]
+                if mode == "ambiguous":
+                    items.append({**items[0], "id": "gen2"})
+            return httpx.Response(200, json={"items": items, "meta": {"total": len(items)}})
+
+        provider = Polza({"api_key": "test", "stt_model": "test/stt"})
+        provider.client.close()
+        provider.client = httpx.Client(base_url="https://polza.ai/api/v1/", transport=httpx.MockTransport(transport))
+        provider.record_cost = lambda operation, units: store.record_cost("meeting", operation, units)
+        with provider.client:
+            self.assertEqual(provider.transcribe(audio), "Текст")
+            self.assertEqual(store.costs("meeting"), {"units": "188285953", "unknown": 0})
+            events.clear()
+            mode = "ambiguous"
+            self.assertEqual(provider.transcribe(audio), "Текст")
+            self.assertEqual(store.costs("meeting"), {"units": "188285953", "unknown": 1})
+
+    @unittest.skipUnless(
+        all(shutil.which(os.environ.get(tool.upper(), tool)) for tool in ("ffmpeg", "ffprobe")),
+        "FFmpeg and ffprobe required",
+    )
+    def test_audio_upload_and_replacement(self):
+        self.set_key()
+        received = []
+
+        def provider_request(request):
+            if request.method == "GET":
+                return httpx.Response(200, json={"items": [], "meta": {"total": 0}})
+            if request.url.path.endswith("/audio/transcriptions"):
+                received.append(request.read())
+                return httpx.Response(200, json={"text": TRANSCRIPT, "usage": {"cost_rub": 0}})
+            return httpx.Response(200, json={"choices": [{"message": {
+                "content": json.dumps(SUMMARY)
+            }}], "usage": {"cost_rub": 0}})
+
+        def provider(config):
+            instance = Polza(config)
+            instance.client.close()
+            instance.client = httpx.Client(base_url="https://polza.ai/api/v1/",
+                transport=httpx.MockTransport(provider_request))
+            return instance
+
+        def make_audio(extension):
+            file = self.directory / ("sample." + extension)
+            subprocess.run([os.environ.get("FFMPEG", "ffmpeg"), "-y", "-v", "error",
+                            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                            str(file)], check=True, capture_output=True)
+            return file.read_bytes()
+
+        with patch("app.pipeline.Polza", side_effect=provider):
+            for extension in ("mp3", "wav", "m4a", "flac", "ogg", "webm"):
+                content = make_audio(extension)
+                identifier = self.upload(content, extension).json()["id"]
+                meeting = self.client.get(f"/api/meetings/{identifier}").json()
+                self.assertEqual(meeting["status"], "ready", meeting)
+                self.assertEqual(self.client.get(f"/api/meetings/{identifier}/audio").content, content)
+                self.assertIn(content, received[-1])
+                self.assertIn(("meeting." + extension).encode(), received[-1])
+            route = f"/api/meetings/{identifier}"
+            before = self.client.get(route).json()
+            bad = self.client.post(route + "/video", params={"format": "mp3"}, content=b"invalid",
+                                   headers={"Content-Type": "application/octet-stream"})
+            self.assertEqual(bad.status_code, 202)
+            after = self.client.get(route).json()
+            self.assertEqual(after["audio_version"], before["audio_version"])
+            self.assertEqual(after["summary"], before["summary"])
+            replacement = make_audio("wav")
+            self.client.post(route + "/video", params={"format": "wav"}, content=replacement,
+                             headers={"Content-Type": "application/octet-stream"})
+            self.assertEqual(self.client.get(route + "/audio").content, replacement)
+            with TestClient(create_app(self.directory)) as restarted:
+                self.assertEqual(restarted.get(route + "/audio").content, replacement)
 
     @unittest.skipUnless(
         all(shutil.which(os.environ.get(tool.upper(), tool)) for tool in ("ffmpeg", "ffprobe")),
@@ -68,17 +177,19 @@ class LiteTests(unittest.TestCase):
         summary = SUMMARY
 
         def polza(request):
-            calls.append(request.url.path)
             self.assertEqual(request.headers["authorization"], "Bearer test-key")
+            if request.method == "GET":
+                return httpx.Response(200, json={"items": [], "meta": {"total": 0}})
+            calls.append(request.url.path)
             if request.url.path.endswith("/audio/transcriptions"):
                 self.assertIn(b"test/stt", request.read())
                 self.assertIn(b"meeting.mp3", request.content)
-                return httpx.Response(200, json={"text": TRANSCRIPT})
+                return httpx.Response(200, json={"text": TRANSCRIPT, "usage": {"cost_rub": 0.00123456}})
             self.assertTrue(request.url.path.endswith("/chat/completions"))
             self.assertIn(b"test/llm", request.read())
             return httpx.Response(200, json={"choices": [{"message": {
                 "content": json.dumps(summary)
-            }}]})
+            }}], "usage": {"cost_rub": 0.00234567}})
 
         def provider(config):
             instance = Polza(config)
@@ -113,16 +224,48 @@ class LiteTests(unittest.TestCase):
                 self.assertEqual(result["summary"], SUMMARY)
                 self.assertEqual(result["title"], SUMMARY["title"])
                 self.assertEqual(result["transcript"], TRANSCRIPT)
+                audio_response = self.client.get(f"/api/meetings/{identifier}/audio")
+                self.assertEqual(audio_response.status_code, 200)
+                self.assertEqual(audio_response.headers["content-type"], "audio/mpeg")
+                part = self.client.get(f"/api/meetings/{identifier}/audio", headers={"Range": "bytes=0-9"})
+                self.assertEqual(part.status_code, 206)
+                self.assertEqual(len(part.content), 10)
                 self.assertTrue((self.directory / "media" / (identifier + ".mp3")).is_file())
                 self.assertFalse((self.directory / "media" / (identifier + "." + extension)).exists())
 
-            for content in (b"not video", sample("mp4", 1), webm):
+            for duration in (1, 301):
+                identifier = self.upload(sample("mp4", duration)).json()["id"]
+                self.assertEqual(self.client.get(f"/api/meetings/{identifier}").json()["status"], "ready")
+            for content in (b"not video", webm):
                 bad = self.upload(content).json()["id"]
                 result = self.client.get(f"/api/meetings/{bad}").json()
                 self.assertEqual(result["status"], "error")
                 self.assertIsNone(result["summary"])
-            self.assertEqual(len(calls), 4)
+            self.assertEqual(len(calls), 8)
 
+            original = self.client.get(f"/api/meetings/{ready_ids[0]}").json()
+            self.assertEqual(original["cost"], {"units": "358023", "unknown": 0})
+            route = f"/api/meetings/{ready_ids[0]}/video"
+            summary = {**SUMMARY, "tasks": "invalid"}
+            failed = self.client.post(route, params={"format": "mp4"}, content=mp4,
+                                      headers={"Content-Type": "application/octet-stream"})
+            self.assertEqual(failed.status_code, 202)
+            unchanged = self.client.get(f"/api/meetings/{ready_ids[0]}").json()
+            self.assertEqual(unchanged["status"], "ready")
+            self.assertEqual(unchanged["summary"], original["summary"])
+            self.assertEqual(unchanged["cost"]["units"], "716046")
+            self.assertEqual(unchanged["transcript"], original["transcript"])
+            summary = {**SUMMARY, "content": "Обновлённый конспект."}
+            self.client.post(route, params={"format": "mp4"}, content=mp4,
+                             headers={"Content-Type": "application/octet-stream"})
+            updated = self.client.get(f"/api/meetings/{ready_ids[0]}").json()
+            self.assertEqual(updated["summary"]["content"], "Обновлённый конспект.")
+            self.assertEqual(updated["title"], original["title"])
+            self.assertNotEqual(updated["audio_version"], original["audio_version"])
+            self.assertEqual(self.client.get(f"/api/meetings/{ready_ids[0]}/audio").status_code, 200)
+            self.assertEqual(updated["cost"]["units"], "1074069")
+            self.assertFalse((self.directory / "media" / (ready_ids[0] + ".mp3")).exists())
+            self.assertEqual(len(list((self.directory / "media").glob(ready_ids[0] + "_*.mp3"))), 1)
             summary = {**SUMMARY, "tasks": "invalid"}
             bad = self.upload(mp4).json()["id"]
             result = self.client.get(f"/api/meetings/{bad}").json()
@@ -139,9 +282,12 @@ class LiteTests(unittest.TestCase):
             self.assertTrue(markdown.text.startswith("# Новый / план\n"))
             self.assertIn("## Открытые вопросы", markdown.text)
             self.assertNotIn("/", unquote(markdown.headers["content-disposition"]))
+            total_before = restarted.get("/api/settings").json()["cost"]
             self.assertEqual(restarted.delete(route).status_code, 204)
+            self.assertEqual(restarted.get("/api/settings").json()["cost"], total_before)
             self.assertEqual(restarted.get(route).status_code, 404)
+            self.assertEqual(restarted.get(route + "/audio").status_code, 404)
             self.assertEqual(restarted.get(f"/api/meetings/{second}").status_code, 200)
-        self.assertFalse((self.directory / "media" / (first + ".mp3")).exists())
+        self.assertFalse(list((self.directory / "media").glob(first + "*.mp3")))
         self.assertTrue((self.directory / "media" / (second + ".mp3")).exists())
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 14)

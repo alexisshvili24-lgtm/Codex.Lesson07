@@ -36,6 +36,11 @@ class Store:
                 CREATE TABLE IF NOT EXISTS configuration (
                     key TEXT PRIMARY KEY, value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS request_costs (
+                    meeting_id TEXT,
+                    amount_units INTEGER,
+                    operation TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS meetings (
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
@@ -53,7 +58,7 @@ class Store:
                 "INSERT OR IGNORE INTO configuration VALUES (?, ?)", DEFAULTS.items()
             )
             db.execute("""
-                UPDATE meetings SET status = 'error', error = 'Обработка прервана перезапуском.'
+                UPDATE meetings SET status = CASE WHEN summary IS NOT NULL THEN 'ready' ELSE 'error' END, error = 'Обработка прервана перезапуском.'
                 WHERE status NOT IN ('ready', 'error')
             """)
 
@@ -107,6 +112,35 @@ class Store:
                 WHERE id = ?
             """, (json.dumps(summary, ensure_ascii=False), summary["title"], meeting_id))
 
+    def begin_replacement(self, meeting_id):
+        with self.connect() as db:
+            return db.execute(
+                "UPDATE meetings SET status = 'upload', error = NULL WHERE id = ? AND status = 'ready'",
+                (meeting_id,),
+            ).rowcount
+
+    def finish_replacement(self, meeting_id, audio, transcript, summary):
+        with self.connect() as db:
+            db.execute("""
+                UPDATE meetings SET audio = ?, transcript = ?, summary = ?, status = 'ready', error = NULL
+                WHERE id = ?
+            """, (audio, transcript, json.dumps(summary, ensure_ascii=False), meeting_id))
+
+    def record_cost(self, meeting_id, operation, units):
+        with self.connect() as db:
+            db.execute("INSERT INTO request_costs (meeting_id, amount_units, operation) VALUES (?, ?, ?)",
+                       (meeting_id, units, operation))
+
+    def costs(self, meeting_id=None):
+        with self.connect() as db:
+            sql = "SELECT COALESCE(SUM(amount_units), 0), COUNT(*) - COUNT(amount_units) FROM request_costs"
+            params = ()
+            if meeting_id is not None:
+                sql += " WHERE meeting_id = ?"
+                params = (meeting_id,)
+            units, unknown = db.execute(sql, params).fetchone()
+        return {"units": str(units), "unknown": unknown}
+
     def rename(self, meeting_id, title):
         with self.connect() as db:
             return db.execute("UPDATE meetings SET title = ?, renamed = 1 WHERE id = ?",
@@ -114,4 +148,5 @@ class Store:
 
     def delete(self, meeting_id):
         with self.connect() as db:
+            db.execute("UPDATE request_costs SET meeting_id = NULL WHERE meeting_id = ?", (meeting_id,))
             db.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))

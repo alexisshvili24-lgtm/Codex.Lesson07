@@ -1,4 +1,4 @@
-# Запуск локального сервера Анализатор встреч. Enter останавливает запущенный этим окном сервер.
+﻿# Запуск локального сервера Анализатор встреч. Enter останавливает запущенный этим окном сервер.
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pythonPath = Join-Path $projectRoot '.venv\Scripts\python.exe'
