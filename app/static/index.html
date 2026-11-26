@@ -50,7 +50,12 @@
       </section>
       <section class="panel" id="transcript-panel" hidden>
         <div class="section-heading"><h2>Транскрипция</h2><a id="transcript-download" class="button" hidden>Скачать транскрипцию</a></div>
-        <div id="transcript" class="prose"></div>
+        <textarea id="transcript" rows="14" aria-label="Транскрипция"></textarea>
+        <div class="actions">
+          <button id="save-transcript" type="button">Сохранить изменения и пересоздать конспект</button>
+          <button id="review-transcript" type="button">Проверить через LLM</button>
+          <button id="retranscribe" type="button">Распознать заново</button>
+        </div>
       </section>
     </article>
     <section id="prompts" hidden>
@@ -83,5 +88,11 @@
       </section>
     </section>
   </main>
+  <dialog id="review-dialog">
+    <div class="section-heading"><h2>Проверка транскрипции</h2><button id="review-close" type="button">Отмена</button></div>
+    <p id="review-message" role="status"></p>
+    <div class="review-layout"><div id="review-list"></div><div id="review-preview" class="review-preview"></div></div>
+    <button class="primary" id="review-save" type="button">Сохранить и пересоздать конспект</button>
+  </dialog>
 </body>
 </html>

@@ -15,6 +15,9 @@ let polling = false;
 let listRequest = 0;
 let meetingRequest = 0;
 let navigation = 0;
+let savedTranscript = "";
+let dirtyTranscript = false;
+let reviewState = null;
 
 async function api(path, options) {
   const response = await fetch("/api/" + path, options);
@@ -47,6 +50,10 @@ function syncNavigation() {
 }
 
 function show(next, id = null) {
+  if (dirtyTranscript && (next !== "meeting" || selected !== id)) {
+    if (!window.confirm("Есть несохранённые изменения транскрипции. Продолжить?")) return false;
+    dirtyTranscript = false;
+  }
   if (next !== "meeting" || selected !== id) {
     const audio = byId("meeting-audio");
     audio.pause();
@@ -61,6 +68,7 @@ function show(next, id = null) {
   notice();
   for (const name of pages) byId(name).hidden = name !== page;
   syncNavigation();
+  return true;
 }
 
 function jsonOptions(method, body) {
@@ -148,8 +156,12 @@ async function refreshMeeting(id) {
   byId("summary-panel").hidden = !meeting.summary;
   byId("transcript-panel").hidden = meeting.transcript === null;
   byId("transcript-download").hidden = meeting.status !== "ready";
-  if (byId("transcript").textContent !== meeting.transcript) {
-    byId("transcript").textContent = meeting.transcript || "";
+  if (!dirtyTranscript) {
+    savedTranscript = meeting.transcript || "";
+    byId("transcript").value = savedTranscript;
+  }
+  for (const id of ["save-transcript", "review-transcript", "retranscribe"]) {
+    byId(id).disabled = meeting.status !== "ready";
   }
   const summaryKey = JSON.stringify(meeting.summary);
   if (meeting.summary && byId("summary").dataset.rendered !== summaryKey) {
@@ -180,7 +192,7 @@ async function refreshMeeting(id) {
 
 let activeMeeting = false;
 async function openMeeting(id, title = "Новая встреча") {
-  show("meeting", id);
+  if (!show("meeting", id)) return;
   activeMeeting = true;
   byId("meeting-title").textContent = title;
   byId("meeting-status").textContent = "Загрузка…";
@@ -197,6 +209,7 @@ async function updateMeeting(id) {
 
 async function upload(file, input, replacementId = null) {
   if (!file || uploading) return;
+  if (replacementId && dirtyTranscript && !window.confirm("Есть несохранённые изменения транскрипции. Продолжить?")) return;
   if (replacementId && !window.confirm("Заменить запись и заново обработать встречу?")) {
     input.value = "";
     return;
@@ -210,7 +223,10 @@ async function upload(file, input, replacementId = null) {
     const result = await api((replacementId ? "meetings/" + replacementId + "/video" : "meetings") + "?format=" + format, {
       method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
     });
-    if (navigation === origin) await openMeeting(result.id);
+    if (navigation === origin) {
+      if (replacementId) dirtyTranscript = false;
+      await openMeeting(result.id);
+    }
   } catch (error) {
     if (navigation === origin) report(error);
   } finally {
@@ -233,7 +249,7 @@ function fillForm(name, form, values) {
 }
 
 async function openForm(name) {
-  show(name);
+  if (!show(name)) return;
   const origin = navigation;
   const form = byId(name).querySelector("form");
   form.hidden = true;
@@ -266,7 +282,7 @@ for (const name of ["prompts", "settings"]) {
     }
   });
 }
-byId("new-meeting").addEventListener("click", () => { show("meetings"); byId("video").focus(); });
+byId("new-meeting").addEventListener("click", () => { if (show("meetings")) byId("video").focus(); });
 for (const [zoneId, inputId, replacement] of [
   ["new-drop", "video", false], ["replace-drop", "replacement-video", true],
 ]) {
@@ -324,3 +340,177 @@ async function refreshLogs() {
   byId("logs").textContent = result.text || "Записей пока нет.";
 }
 byId("refresh-logs").addEventListener("click", () => refreshLogs().catch(report));
+
+byId("transcript").addEventListener("input", () => {
+  dirtyTranscript = byId("transcript").value !== savedTranscript;
+});
+window.addEventListener("beforeunload", (event) => {
+  if (dirtyTranscript) event.preventDefault();
+});
+
+async function saveTranscript(text, original) {
+  const id = selected;
+  await api("meetings/" + id + "/transcript", jsonOptions("POST", { transcript: text, original }));
+  dirtyTranscript = false;
+  await refreshMeeting(id);
+  notice("Транскрипция и конспект обновлены.");
+}
+byId("save-transcript").addEventListener("click", async () => {
+  try {
+    await saveTranscript(byId("transcript").value, savedTranscript);
+  } catch (error) { report(error); }
+});
+byId("retranscribe").addEventListener("click", async () => {
+  if (dirtyTranscript && !window.confirm("Есть несохранённые изменения транскрипции. Продолжить?")) return;
+  if (!window.confirm("Распознать аудиозапись заново? Запрос оплачивается.")) return;
+  const id = selected;
+  try {
+    notice("Повторное распознавание…");
+    await api("meetings/" + id + "/retranscribe", { method: "POST" });
+    dirtyTranscript = false;
+    await refreshMeeting(id);
+    notice("Распознавание завершено.");
+  } catch (error) { report(error); }
+});
+
+function renderReview() {
+  const state = reviewState;
+  const preview = byId("review-preview");
+  const list = byId("review-list");
+  list.replaceChildren();
+  const edits = [...state.edits.values()].sort((a, b) => a.start - b.start);
+  const conflict = edits.some((edit, index) => index && edits[index - 1].end > edit.start);
+  byId("review-message").textContent = conflict ? "Выбранные исправления пересекаются." : "";
+  byId("review-save").disabled = conflict;
+  preview.replaceChildren();
+  const active = state.active;
+  const activeStart = active?.matches[active.index];
+  const activeEnd = activeStart === undefined ? -1 : activeStart + active.original.length;
+  const pieces = edits.map(edit => ({ ...edit, replacement: true }));
+  if (activeStart !== undefined && !edits.some(edit => edit.start < activeEnd && edit.end > activeStart)) {
+    pieces.push({ start: activeStart, end: activeEnd, text: state.original.slice(activeStart, activeEnd), replacement: false });
+  }
+  pieces.sort((a, b) => a.start - b.start);
+  let position = 0;
+  let activeMark = null;
+  for (const piece of pieces) {
+    if (piece.start < position) continue;
+    preview.append(document.createTextNode(state.original.slice(position, piece.start)));
+    const mark = document.createElement("mark");
+    mark.textContent = piece.text;
+    if (piece.start === activeStart && piece.end === activeEnd) activeMark = mark;
+    preview.append(mark);
+    position = piece.end;
+  }
+  preview.append(document.createTextNode(state.original.slice(position)));
+  if (activeMark && state.scroll) {
+    requestAnimationFrame(() => activeMark.scrollIntoView({ block: "center" }));
+    state.scroll = false;
+  }
+  for (const group of state.groups) {
+    const card = document.createElement("section");
+    card.className = "review-card";
+    const heading = document.createElement("strong");
+    heading.textContent = group.original;
+    card.append(heading);
+    if (!group.matches.length) {
+      const missing = document.createElement("p");
+      missing.textContent = "Фрагмент не найден";
+      card.append(missing);
+      list.append(card);
+      continue;
+    }
+    const nav = document.createElement("div");
+    const back = document.createElement("button");
+    const next = document.createElement("button");
+    back.textContent = "Назад"; next.textContent = "Вперёд";
+    back.type = next.type = "button";
+    const counter = document.createElement("span");
+    counter.textContent = ` ${group.index + 1} / ${group.matches.length} `;
+    back.disabled = group.index === 0;
+    next.disabled = group.index === group.matches.length - 1;
+    back.onclick = () => { group.index--; state.active = group; state.scroll = true; renderReview(); };
+    next.onclick = () => { group.index++; state.active = group; state.scroll = true; renderReview(); };
+    nav.append(back, counter, next);
+    card.append(nav);
+    const start = group.matches[group.index];
+    const key = start + ":" + (start + group.original.length);
+    const reason = document.createElement("p");
+    reason.textContent = group.options.map(option => option.reason).join(" ");
+    card.append(reason);
+    const select = document.createElement("select");
+    const unchanged = document.createElement("option");
+    unchanged.textContent = "Оставить без изменений";
+    unchanged.value = "";
+    select.append(unchanged);
+    for (const option of group.options) {
+      const node = document.createElement("option");
+      node.value = option.corrected;
+      node.textContent = option.corrected;
+      select.append(node);
+    }
+    const field = document.createElement("textarea");
+    field.rows = 3;
+    field.setAttribute("aria-label", "Итоговый вариант");
+    field.value = state.edits.get(key)?.text ?? group.original;
+    select.onchange = () => {
+      field.value = select.value || group.original;
+      field.dispatchEvent(new Event("input"));
+    };
+    field.oninput = () => {
+      if (field.value === group.original) state.edits.delete(key);
+      else state.edits.set(key, { start, end: start + group.original.length, text: field.value });
+      const selectionStart = field.selectionStart;
+      renderReview();
+      const replacement = byId("review-list").querySelectorAll("textarea")[state.groups.filter(g => g.matches.length).indexOf(group)];
+      replacement.focus();
+      replacement.setSelectionRange(selectionStart, selectionStart);
+    };
+    card.append(select, field);
+    list.append(card);
+    heading.onclick = () => { state.active = group; state.scroll = true; renderReview(); };
+    card.addEventListener("focusin", () => {
+      if (state.active !== group) { state.active = group; state.scroll = true; }
+    });
+  }
+}
+
+byId("review-transcript").addEventListener("click", async () => {
+  if (dirtyTranscript && !window.confirm("Есть несохранённые изменения. Проверить сохранённый текст?")) return;
+  try {
+    notice("Проверка транскрипции…");
+    const result = await api("meetings/" + selected + "/review", { method: "POST" });
+    const groups = [];
+    for (const item of result.suggestions) {
+      let group = groups.find(entry => entry.original === item.original);
+      if (!group) {
+        group = { original: item.original, options: [], matches: [], index: 0 };
+        let pos = 0;
+        while ((pos = result.original.indexOf(item.original, pos)) !== -1) {
+          group.matches.push(pos);
+          pos += 1;
+        }
+        groups.push(group);
+      }
+      if (!group.options.some(option => option.corrected === item.corrected)) group.options.push(item);
+    }
+    reviewState = { original: result.original, groups, edits: new Map(),
+      active: groups.find(group => group.matches.length), scroll: true };
+    renderReview();
+    if (!groups.length) byId("review-message").textContent = "Замечаний не найдено.";
+    byId("review-dialog").showModal();
+    notice();
+  } catch (error) { report(error); }
+});
+byId("review-close").onclick = () => byId("review-dialog").close();
+byId("review-save").onclick = async () => {
+  let text = reviewState.original;
+  const edits = [...reviewState.edits.values()].sort((a, b) => b.start - a.start);
+  for (const edit of edits) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
+  try {
+    byId("review-save").disabled = true;
+    await saveTranscript(text, reviewState.original);
+    byId("review-dialog").close();
+  } catch (error) { byId("review-message").textContent = error.message; }
+  finally { byId("review-save").disabled = false; }
+};

@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from decimal import Decimal, InvalidOperation
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,6 +15,20 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger(__name__)
 transcription_lock = threading.Lock()
+
+
+def save_provider_response(data_dir, context, operation, response, api_key):
+    response_dir = data_dir / "provider-responses" / context
+    response_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    name = f"{stamp}_{operation.replace('/', '-')}_http-{response.status_code}_{uuid4().hex}.json"
+    content = response.content
+    key = api_key.encode("utf-8")
+    if key and key in content:
+        content = content.replace(key, b"[REDACTED]")
+        logger.warning("context=%s operation=%s секрет удалён из ответа", context, operation)
+    (response_dir / name).write_bytes(content)
+    logger.info("context=%s operation=%s ответ сохранён в %s", context, operation, name)
 
 
 class ProcessingError(Exception):
@@ -33,6 +48,7 @@ class Polza:
     def __init__(self, config):
         self.config = config
         self.record_cost = None
+        self.save_response = None
         self.client = httpx.Client(
             base_url="https://polza.ai/api/v1/",
             headers={"Authorization": "Bearer " + config["api_key"]},
@@ -45,6 +61,11 @@ class Polza:
                 "dateFrom": since.isoformat(), "limit": 100,
                 "sortBy": "createdAt", "sortOrder": "desc",
             }, timeout=15)
+            if self.save_response:
+                try:
+                    self.save_response("history/generations", response)
+                except OSError:
+                    logger.exception("operation=history/generations не удалось сохранить ответ провайдера")
             response.raise_for_status()
             result = response.json()
             items = result.get("items")
@@ -69,6 +90,11 @@ class Polza:
     def request(self, endpoint, **kwargs):
         try:
             response = self.client.post(endpoint, **kwargs)
+            if self.save_response:
+                try:
+                    self.save_response(endpoint, response)
+                except OSError:
+                    logger.exception("operation=%s не удалось сохранить ответ провайдера", endpoint)
             response.raise_for_status()
             result = response.json()
             usage = result.get("usage", {}) if isinstance(result, dict) else {}
@@ -135,6 +161,33 @@ class Polza:
         if not isinstance(text, str) or not text.strip():
             raise ProcessingError("Polza.ai не вернул текст транскрипции.")
         return text
+
+    def review(self, transcript):
+        result, _ = self.request("chat/completions", json={
+            "model": self.config["review_model"],
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": (
+                    self.config["review_prompt"] +
+                    '\nВерни только JSON: {"suggestions":[{"original":"точная цитата",'
+                    '"corrected":"исправление","reason":"причина"}]}. '
+                    "Не переписывай весь текст. Предлагай только вероятные ошибки."
+                )},
+                {"role": "user", "content": transcript},
+            ],
+        })
+        try:
+            data = json.loads(result["choices"][0]["message"]["content"])
+            if set(data) != {"suggestions"} or not isinstance(data["suggestions"], list):
+                raise ValueError("invalid suggestions")
+            for item in data["suggestions"]:
+                if not isinstance(item, dict) or set(item) != {"original", "corrected", "reason"}:
+                    raise ValueError("invalid suggestion")
+                if not all(isinstance(item[k], str) for k in item) or not item["original"]:
+                    raise ValueError("invalid suggestion fields")
+            return data
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise ProcessingError("Polza.ai вернул некорректные предложения проверки.")
 
     def summarize(self, transcript):
         contract = json.dumps(Summary.model_json_schema(), ensure_ascii=False)
@@ -233,6 +286,10 @@ def process(store, meeting_id, video, config, replacement=False):
         if is_video:
             video.unlink()
         provider = Polza(config)
+
+        provider.save_response = lambda operation, response: save_provider_response(
+            store.path.parent, meeting_id, operation, response, config["api_key"]
+        )
         provider.record_cost = lambda operation, units: store.record_cost(meeting_id, operation, units)
         with provider.client:
             stage = "transcribe"

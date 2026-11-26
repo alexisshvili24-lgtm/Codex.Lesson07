@@ -111,6 +111,55 @@ class LiteTests(unittest.TestCase):
             self.assertEqual(provider.transcribe(audio), "Текст")
             self.assertEqual(store.costs("meeting"), {"units": "188285953", "unknown": 1})
 
+    def test_transcript_actions_preserve_data(self):
+        from app.store import Store
+        store = Store(self.directory / "meetings.sqlite3")
+        self.set_key()
+        store.create("12345678-1234-4234-8234-123456789012")
+        key = "12345678-1234-4234-8234-123456789012"
+        store.set_transcript(key, "тест тест")
+        store.finish(key, SUMMARY)
+        audio = self.directory / "media" / (key + ".mp3")
+        audio.write_bytes(b"audio")
+        store.set_audio(key, audio.name)
+        route = "/api/meetings/" + key
+
+        def transport(request):
+            body = json.loads(request.content)
+            if body["model"] == "test/llm":
+                result = SUMMARY
+            else:
+                result = {"suggestions": [{"original": "тест", "corrected": "текст", "reason": "ошибка"}]}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}],
+                                             "usage": {"cost_rub": 0.01}})
+
+        def provider(config):
+            instance = Polza(config)
+            instance.client.close()
+            instance.client = httpx.Client(base_url="https://polza.ai/api/v1/",
+                                           transport=httpx.MockTransport(transport))
+            return instance
+
+        with patch("app.main.Polza", side_effect=provider):
+            result = self.client.post(route + "/review")
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["original"], "тест тест")
+            stale = self.client.post(route + "/transcript", json={"original": "устарело", "transcript": "новый"})
+            self.assertEqual(stale.status_code, 409)
+            saved = self.client.post(route + "/transcript", json={"original": "тест тест", "transcript": "текст тест"})
+            self.assertEqual(saved.status_code, 200)
+            self.assertEqual(self.client.get(route).json()["transcript"], "текст тест")
+            with patch.object(Polza, "summarize", side_effect=RuntimeError("failure")):
+                failure = self.client.post(route + "/transcript", json={"original": "текст тест", "transcript": "другое"})
+                self.assertEqual(failure.status_code, 502)
+            meeting = self.client.get(route).json()
+            self.assertEqual(meeting["transcript"], "текст тест")
+            self.assertEqual(meeting["summary"], SUMMARY)
+            with patch.object(Polza, "transcribe", return_value="заново"):
+                self.assertEqual(self.client.post(route + "/retranscribe").status_code, 200)
+            self.assertEqual(self.client.get(route).json()["transcript"], "заново")
+            self.assertEqual(audio.read_bytes(), b"audio")
+
     @unittest.skipUnless(
         all(shutil.which(os.environ.get(tool.upper(), tool)) for tool in ("ffmpeg", "ffprobe")),
         "FFmpeg and ffprobe required",
@@ -224,6 +273,11 @@ class LiteTests(unittest.TestCase):
                 self.assertEqual(result["summary"], SUMMARY)
                 self.assertEqual(result["title"], SUMMARY["title"])
                 self.assertEqual(result["transcript"], TRANSCRIPT)
+                response_files = list((self.directory / "provider-responses" / identifier).glob("*.json"))
+                self.assertEqual(len(response_files), 3)
+                self.assertTrue(any("history-generations" in path.name for path in response_files))
+                stt = next(path for path in response_files if "audio-transcriptions" in path.name)
+                self.assertEqual(json.loads(stt.read_bytes())["text"], TRANSCRIPT)
                 audio_response = self.client.get(f"/api/meetings/{identifier}/audio")
                 self.assertEqual(audio_response.status_code, 200)
                 self.assertEqual(audio_response.headers["content-type"], "audio/mpeg")
