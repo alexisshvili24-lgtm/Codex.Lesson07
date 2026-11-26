@@ -1,0 +1,63 @@
+:root {
+  color-scheme: dark;
+  --background: #101216;
+  --surface: #191d24;
+  --hover: #272d38;
+  --border: #353d49;
+  --text: #edf1f7;
+  --muted: #a9b4c4;
+  --accent: #bce7b5;
+  --accent-hover: #d4f4ce;
+  --accent-text: #142719;
+  --error: #ffb3ac;
+  --radius: .75rem;
+  --gap: 1rem;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  line-height: 1.55;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--background); color: var(--text); display: grid; grid-template-columns: 19rem minmax(0, 1fr); min-height: 100vh; }
+.sidebar { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow: auto; display: grid; gap: var(--gap); padding: 1.5rem; background: var(--surface); border-right: 1px solid var(--border); min-height: 100vh; }
+.sidebar { align-content: start; }
+.brand { color: var(--text); text-decoration: none; font-weight: 700; font-size: 1.2rem; margin-bottom: .5rem; }
+.secondary-nav { border-top: 1px solid var(--border); padding-top: .7rem; }
+.meeting-list { list-style: none; padding: 0; margin: .35rem 0 0; max-height: min(28rem, 44vh); overflow-y: auto; }
+.meeting-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .2rem; align-items: center; }
+.meeting-list button:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+main { width: min(100%, 70rem); padding: clamp(1rem, 4vw, 3.5rem); margin-inline: auto; overflow-wrap: anywhere; }
+h1 { font-size: clamp(1.65rem, 4vw, 2.65rem); letter-spacing: -.035em; line-height: 1.15; margin: 0 0 1.35rem; }
+h2, h3 { margin: 0; }
+h3 { margin-top: 1rem; }
+p { margin: .35rem 0; }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: clamp(1rem, 3vw, 1.75rem); margin-bottom: var(--gap); }
+.upload { border-style: dashed; }
+.upload label { font-size: 1.15rem; }
+.upload input { margin-top: var(--gap); }
+#file-hint, #key-status, #meeting-status { color: var(--muted); }
+.meeting-header { margin-bottom: 1.5rem; }
+.meeting-header h1 { margin-bottom: .4rem; }
+.section-heading { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: var(--gap); margin-bottom: var(--gap); }
+.prose { white-space: pre-wrap; }
+form { display: grid; gap: var(--gap); }
+form button { justify-self: start; }
+label { display: block; font-weight: 600; }
+input, textarea, select { display: block; width: 100%; max-width: 100%; font: inherit; color: var(--text); background: var(--background); border: 1px solid var(--border); border-radius: .45rem; padding: .55rem .7rem; margin-top: .35rem; }
+textarea { resize: vertical; }
+button, .button, input::file-selector-button { font: inherit; cursor: pointer; color: var(--text); background: var(--background); border: 1px solid var(--border); border-radius: .5rem; padding: .45rem .8rem; text-decoration: none; }
+input::file-selector-button { margin-right: .7rem; }
+button:hover, .button:hover, input::file-selector-button:hover { background: var(--hover); }
+.primary { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 650; }
+.primary:hover { background: var(--accent-hover); }
+.nav-button { border-color: transparent; background: transparent; width: 100%; text-align: left; }
+[aria-current="page"] { background: var(--hover); color: var(--accent); }
+.icon-button { padding: .14rem .4rem; background: transparent; border-color: transparent; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:disabled { opacity: .5; cursor: default; }
+#notice { margin: 0 0 var(--gap); padding: .6rem .85rem; border: 1px solid var(--border); border-radius: var(--radius); }
+#notice.error, #meeting-status.error { color: var(--error); }
+@media (max-width: 44rem) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: static; min-height: auto; max-height: none; border-right: 0; border-bottom: 1px solid var(--border); padding: 1rem; }
+  .meeting-list { max-height: 12rem; }
+}

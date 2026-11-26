@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Анализатор встреч</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/">Анализатор встреч</a>
+    <button class="primary" id="new-meeting">+ Новая встреча</button>
+    <nav aria-label="Встречи">
+      <button class="nav-button" data-page="meetings">Встречи</button>
+      <ul id="meeting-list" class="meeting-list"></ul>
+    </nav>
+    <nav class="secondary-nav" aria-label="Управление">
+      <button class="nav-button" data-page="prompts">Промпты</button>
+      <button class="nav-button" data-page="settings">Настройки</button>
+    </nav>
+  </aside>
+  <main>
+    <p id="notice" role="status" hidden></p>
+    <section id="meetings" aria-labelledby="upload-title">
+      <h1 id="upload-title">Новая встреча</h1>
+      <div class="upload panel">
+        <label for="video">Выберите видео встречи</label>
+        <p id="file-hint">MP4 или WebM · 2–5 минут · до 256 МиБ</p>
+        <input id="video" type="file" accept=".mp4,.webm" aria-describedby="file-hint">
+      </div>
+    </section>
+    <article id="meeting" hidden>
+      <header class="meeting-header">
+        <h1 id="meeting-title"></h1>
+        <p id="meeting-status" role="status"></p>
+      </header>
+      <section class="panel" id="summary-panel" hidden>
+        <div class="section-heading"><h2>Конспект</h2><a id="summary-download" class="button">Скачать конспект</a></div>
+        <div id="summary"></div>
+      </section>
+      <section class="panel" id="transcript-panel" hidden>
+        <div class="section-heading"><h2>Транскрипция</h2><a id="transcript-download" class="button" hidden>Скачать транскрипцию</a></div>
+        <div id="transcript" class="prose"></div>
+      </section>
+    </article>
+    <section id="prompts" hidden>
+      <h1>Промпты</h1>
+      <form class="panel">
+        <label>Создание конспекта<textarea name="summary_prompt" rows="6" required maxlength="16000"></textarea></label>
+        <label>Проверка транскрипции<textarea name="review_prompt" rows="6" required maxlength="16000"></textarea></label>
+        <button class="primary" type="submit">Сохранить промпты</button>
+      </form>
+    </section>
+    <section id="settings" hidden>
+      <h1>Настройки</h1>
+      <form class="panel" autocomplete="off">
+        <label>Провайдер<select name="provider"><option value="polza">Polza.ai</option></select></label>
+        <label>API-ключ<input name="api_key" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="key-status"></label>
+        <p id="key-status"></p>
+        <label>Распознавание речи<input name="stt_model" required maxlength="200"></label>
+        <label>Проверка транскрипции<input name="review_model" required maxlength="200"></label>
+        <label>Создание конспекта<input name="summary_model" required maxlength="200"></label>
+        <button class="primary" type="submit">Сохранить настройки</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>
