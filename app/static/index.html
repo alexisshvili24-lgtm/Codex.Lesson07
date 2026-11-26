@@ -29,6 +29,15 @@
         <p id="file-hint">MP4, WebM, MP3, WAV, M4A, FLAC или OGG</p>
         <input id="video" type="file" accept=".mp4,.webm,.mp3,.wav,.m4a,.flac,.ogg" aria-describedby="file-hint">
       </div>
+      <section class="panel" aria-labelledby="external-title">
+        <div class="section-heading">
+          <h2 id="external-title">Внешние папки</h2>
+          <button type="button" id="refresh-external">Обновить список файлов</button>
+        </div>
+        <p id="external-status" role="status"></p>
+        <ul id="external-errors" aria-live="polite" hidden></ul>
+        <ul id="external-files" class="external-files" hidden></ul>
+      </section>
     </section>
     <article id="meeting" hidden>
       <header class="meeting-header">
@@ -80,6 +89,11 @@
         <label>Распознавание речи<input name="stt_model" required maxlength="200"></label>
         <label>Проверка транскрипции<input name="review_model" required maxlength="200"></label>
         <label>Создание конспекта<input name="summary_model" required maxlength="200"></label>
+        <fieldset class="external-settings">
+          <legend>Внешние папки</legend>
+          <label>Публичная папка Google Drive<input name="google_folder_url" type="url" maxlength="2048"></label>
+          <label>Публичная папка Яндекс.Диска<input name="yandex_folder_url" type="url" maxlength="2048"></label>
+        </fieldset>
         <button class="primary" type="submit">Сохранить настройки</button>
       </form>
       <section class="panel">

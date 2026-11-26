@@ -10,6 +10,8 @@ DEFAULTS = {
     "stt_model": "ai-sage/gigaam-v3",
     "review_model": "deepseek/deepseek-v4.1-flash-1017",
     "summary_model": "deepseek/deepseek-v4.1-flash-1017",
+    "google_folder_url": "",
+    "yandex_folder_url": "",
     "summary_prompt": "Кратко изложи содержание встречи, выдели решения, задачи и открытые вопросы. Не выдумывай факты.",
     "review_prompt": "Найди вероятные ошибки распознавания и предложи точечные исправления с обоснованием.",
 }
@@ -23,6 +25,7 @@ class Store:
     def connect(self):
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
         try:
             with connection:
                 yield connection
@@ -53,6 +56,13 @@ class Store:
                     summary TEXT,
                     renamed INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS meeting_external_files (
+                    meeting_id TEXT PRIMARY KEY NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                    provider TEXT NOT NULL CHECK (provider IN ('google', 'yandex')),
+                    file_id TEXT NOT NULL CHECK (file_id <> ''),
+                    source_url TEXT NOT NULL,
+                    UNIQUE (provider, file_id)
+                );
             """)
             db.executemany(
                 "INSERT OR IGNORE INTO configuration VALUES (?, ?)", DEFAULTS.items()
@@ -76,11 +86,22 @@ class Store:
             db.execute("INSERT INTO meetings (id, title, status) VALUES (?, ?, ?)",
                        (meeting_id, "Новая встреча", "upload"))
 
+    def create_external(self, meeting_id, provider, file_id, source_url):
+        with self.connect() as db:
+            db.execute("INSERT INTO meetings (id, title, status) VALUES (?, ?, ?)",
+                       (meeting_id, "Новая встреча", "upload"))
+            db.execute("INSERT INTO meeting_external_files VALUES (?, ?, ?, ?)",
+                       (meeting_id, provider, file_id, source_url))
+
     def list(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute("""
                 SELECT id, title, status FROM meetings ORDER BY created_at DESC, rowid DESC
             """)]
+
+    def used_external_files(self):
+        with self.connect() as db:
+            return {tuple(row) for row in db.execute("SELECT provider, file_id FROM meeting_external_files")}
 
     def get(self, meeting_id):
         with self.connect() as db:
