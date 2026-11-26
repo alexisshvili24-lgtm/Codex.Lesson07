@@ -52,6 +52,10 @@ class Prompts(Form):
     review_prompt: str = Field(min_length=1, max_length=16000)
 
 
+class ReviewText(BaseModel):
+    transcript: str = Field(min_length=1)
+
+
 class TranscriptEdit(BaseModel):
     transcript: str = Field(min_length=1)
     original: str
@@ -223,7 +227,7 @@ def create_app(data_dir: Path):
         return provider
 
     @app.post("/api/meetings/{meeting_id}/review")
-    def review(meeting_id: UUID):
+    def review(meeting_id: UUID, payload: ReviewText):
         key = str(meeting_id)
         meeting = find(key)
         if meeting["status"] != "ready" or not meeting["transcript"]:
@@ -231,8 +235,8 @@ def create_app(data_dir: Path):
         provider = meeting_provider(key)
         try:
             with provider.client:
-                result = provider.review(meeting["transcript"])
-            return {**result, "original": meeting["transcript"]}
+                result = provider.review(payload.transcript)
+            return {**result, "original": payload.transcript}
         except ProcessingError as error:
             logger.warning("meeting=%s review error=%s", key, error)
             raise HTTPException(502, str(error)) from error
@@ -254,27 +258,6 @@ def create_app(data_dir: Path):
             logger.exception("meeting=%s обновление конспекта не удалось", key)
             store.stage(key, "ready", "Не удалось пересоздать конспект. Прежние данные сохранены.")
             raise HTTPException(502, "Не удалось пересоздать конспект. Прежние данные сохранены.") from error
-
-    @app.post("/api/meetings/{meeting_id}/retranscribe")
-    def retranscribe(meeting_id: UUID):
-        key = str(meeting_id)
-        meeting = find(key)
-        if not meeting["audio"]:
-            raise HTTPException(409, "Аудиозапись отсутствует.")
-        provider = meeting_provider(key)
-        if not store.begin_edit(key, meeting["transcript"]):
-            provider.client.close()
-            raise HTTPException(409, "Встреча уже обрабатывается.")
-        try:
-            with provider.client:
-                transcript = provider.transcribe(media / Path(meeting["audio"]).name)
-                summary = provider.summarize(transcript)
-            store.complete_edit(key, transcript, summary)
-            return {"ok": True}
-        except Exception as error:
-            logger.exception("meeting=%s повторное распознавание не удалось", key)
-            store.stage(key, "ready", "Повторное распознавание не удалось. Прежние данные сохранены.")
-            raise HTTPException(502, "Повторное распознавание не удалось. Прежние данные сохранены.") from error
 
     @app.get("/api/meetings/{meeting_id}/audio")
     def meeting_audio(meeting_id: UUID):

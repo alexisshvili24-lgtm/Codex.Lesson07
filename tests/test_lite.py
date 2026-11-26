@@ -141,9 +141,9 @@ class LiteTests(unittest.TestCase):
             return instance
 
         with patch("app.main.Polza", side_effect=provider):
-            result = self.client.post(route + "/review")
+            result = self.client.post(route + "/review", json={"transcript": "исправленный текст"})
             self.assertEqual(result.status_code, 200)
-            self.assertEqual(result.json()["original"], "тест тест")
+            self.assertEqual(result.json()["original"], "исправленный текст")
             stale = self.client.post(route + "/transcript", json={"original": "устарело", "transcript": "новый"})
             self.assertEqual(stale.status_code, 409)
             saved = self.client.post(route + "/transcript", json={"original": "тест тест", "transcript": "текст тест"})
@@ -155,9 +155,6 @@ class LiteTests(unittest.TestCase):
             meeting = self.client.get(route).json()
             self.assertEqual(meeting["transcript"], "текст тест")
             self.assertEqual(meeting["summary"], SUMMARY)
-            with patch.object(Polza, "transcribe", return_value="заново"):
-                self.assertEqual(self.client.post(route + "/retranscribe").status_code, 200)
-            self.assertEqual(self.client.get(route).json()["transcript"], "заново")
             self.assertEqual(audio.read_bytes(), b"audio")
 
     @unittest.skipUnless(
