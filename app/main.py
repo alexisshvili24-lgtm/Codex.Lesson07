@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from .pipeline import process
+from .pipeline import process, save_provider_response, Polza, ProcessingError
 from .store import Store
 
 
@@ -50,6 +50,15 @@ class ConnectionCheck(Form):
 class Prompts(Form):
     summary_prompt: str = Field(min_length=1, max_length=16000)
     review_prompt: str = Field(min_length=1, max_length=16000)
+
+
+class ReviewText(BaseModel):
+    transcript: str = Field(min_length=1)
+
+
+class TranscriptEdit(BaseModel):
+    transcript: str = Field(min_length=1)
+    original: str
 
 
 class Title(Form):
@@ -124,6 +133,10 @@ def create_app(data_dir: Path):
         except httpx.RequestError:
             logger.warning("Проверка Polza.ai: соединение не установлено")
             raise HTTPException(502, "Не удалось подключиться к Polza.ai.")
+        try:
+            save_provider_response(data_dir, "settings", "balance", response, key)
+        except OSError:
+            logger.exception("operation=balance не удалось сохранить ответ провайдера")
         if response.status_code in (401, 403):
             logger.warning("Проверка Polza.ai: ключ отклонён, HTTP %s", response.status_code)
             raise HTTPException(400, "Polza.ai отклонил ключ или доступ к балансу.")
@@ -202,6 +215,49 @@ def create_app(data_dir: Path):
         result = find(str(meeting_id))
         return {**{key: result[key] for key in ("id", "title", "status", "error", "transcript", "summary")},
                 "audio_version": result["audio"], "cost": store.costs(str(meeting_id))}
+
+    def meeting_provider(key):
+        config = store.config()
+        if not config["api_key"]:
+            raise HTTPException(409, "Укажите API-ключ Polza.ai в настройках.")
+        provider = Polza(config)
+        provider.record_cost = lambda operation, units: store.record_cost(key, operation, units)
+        provider.save_response = lambda operation, response: save_provider_response(
+            store.path.parent, key, operation, response, config["api_key"])
+        return provider
+
+    @app.post("/api/meetings/{meeting_id}/review")
+    def review(meeting_id: UUID, payload: ReviewText):
+        key = str(meeting_id)
+        meeting = find(key)
+        if meeting["status"] != "ready" or not meeting["transcript"]:
+            raise HTTPException(409, "Проверка доступна для готовой встречи.")
+        provider = meeting_provider(key)
+        try:
+            with provider.client:
+                result = provider.review(payload.transcript)
+            return {**result, "original": payload.transcript}
+        except ProcessingError as error:
+            logger.warning("meeting=%s review error=%s", key, error)
+            raise HTTPException(502, str(error)) from error
+
+    @app.post("/api/meetings/{meeting_id}/transcript")
+    def update_transcript(meeting_id: UUID, payload: TranscriptEdit):
+        key = str(meeting_id)
+        find(key)
+        provider = meeting_provider(key)
+        if not store.begin_edit(key, payload.original):
+            provider.client.close()
+            raise HTTPException(409, "Транскрипция изменилась или встреча обрабатывается. Откройте её заново.")
+        try:
+            with provider.client:
+                summary = provider.summarize(payload.transcript)
+            store.complete_edit(key, payload.transcript, summary)
+            return {"ok": True}
+        except Exception as error:
+            logger.exception("meeting=%s обновление конспекта не удалось", key)
+            store.stage(key, "ready", "Не удалось пересоздать конспект. Прежние данные сохранены.")
+            raise HTTPException(502, "Не удалось пересоздать конспект. Прежние данные сохранены.") from error
 
     @app.get("/api/meetings/{meeting_id}/audio")
     def meeting_audio(meeting_id: UUID):

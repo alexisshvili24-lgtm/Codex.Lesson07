@@ -45,12 +45,17 @@
         <audio id="meeting-audio" controls preload="metadata" aria-label="Аудиозапись встречи"></audio>
       </section>
       <section class="panel" id="summary-panel" hidden>
-        <div class="section-heading"><h2>Конспект</h2><a id="summary-download" class="button">Скачать конспект</a></div>
-        <div id="summary"></div>
+        <details class="content-disclosure">
+          <summary class="section-heading"><h2>Конспект</h2><a id="summary-download" class="button">Скачать конспект</a></summary>
+          <div id="summary"></div>
+        </details>
       </section>
       <section class="panel" id="transcript-panel" hidden>
-        <div class="section-heading"><h2>Транскрипция</h2><a id="transcript-download" class="button" hidden>Скачать транскрипцию</a></div>
-        <div id="transcript" class="prose"></div>
+        <details class="content-disclosure">
+          <summary class="section-heading"><h2>Транскрипция</h2><a id="transcript-download" class="button" hidden>Скачать транскрипцию</a></summary>
+          <div id="transcript" class="prose"></div>
+          <div class="actions"><button id="edit-transcript" type="button">Редактировать транскрипцию</button></div>
+        </details>
       </section>
     </article>
     <section id="prompts" hidden>
@@ -83,5 +88,17 @@
       </section>
     </section>
   </main>
+  <dialog id="review-dialog">
+    <div class="section-heading"><h2>Редактирование транскрипции</h2><button id="review-close" type="button">Отмена</button></div>
+    <div class="actions" role="tablist" aria-label="Режим редактирования">
+      <button id="manual-tab" type="button" role="tab" aria-selected="true">Редактирование вручную</button>
+      <button id="review-tab" type="button" role="tab" aria-selected="false">Проверка через LLM</button>
+    </div>
+    <textarea id="manual-transcript" rows="18" aria-label="Текст транскрипции"></textarea>
+    <p id="review-message" role="status" aria-live="polite"></p>
+    <div id="review-loading" class="review-loading" hidden><span class="spinner" aria-hidden="true"></span> Проверяем транскрипцию…</div>
+    <div id="review-layout" class="review-layout" hidden><div id="review-list"></div><div id="review-preview" class="review-preview"></div></div>
+    <button class="primary" id="review-save" type="button">Сохранить и пересоздать конспект</button>
+  </dialog>
 </body>
 </html>

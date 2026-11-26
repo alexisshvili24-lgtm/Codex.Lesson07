@@ -126,6 +126,17 @@ class Store:
                 WHERE id = ?
             """, (audio, transcript, json.dumps(summary, ensure_ascii=False), meeting_id))
 
+    def begin_edit(self, meeting_id, original):
+        with self.connect() as db:
+            return db.execute(
+                "UPDATE meetings SET status = 'summary', error = NULL WHERE id = ? AND status = 'ready' AND transcript = ?",
+                (meeting_id, original)).rowcount
+
+    def complete_edit(self, meeting_id, transcript, summary):
+        with self.connect() as db:
+            db.execute("UPDATE meetings SET transcript = ?, summary = ?, status = 'ready', error = NULL WHERE id = ?",
+                       (transcript, json.dumps(summary, ensure_ascii=False), meeting_id))
+
     def record_cost(self, meeting_id, operation, units):
         with self.connect() as db:
             db.execute("INSERT INTO request_costs (meeting_id, amount_units, operation) VALUES (?, ?, ?)",
