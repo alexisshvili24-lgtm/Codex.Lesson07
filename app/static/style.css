@@ -42,6 +42,14 @@ p { margin: .35rem 0; }
 .content-disclosure > summary.section-heading h2 { display: inline-block; }
 .content-disclosure > summary.section-heading .button { float: right; }
 .prose { white-space: pre-wrap; }
+.external-settings { display: grid; gap: var(--gap); min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); }
+.external-files { margin-bottom: 0; }
+.external-files li + li { margin-top: .5rem; }
+.external-files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem 1rem; align-items: center; }
+.external-files li small { grid-column: 1; }
+.external-files li button { grid-column: 2; grid-row: 1 / span 2; }
+.external-files small { display: block; color: var(--muted); }
+#external-errors { color: var(--error); }
 form { display: grid; gap: var(--gap); }
 form button { justify-self: start; }
 label { display: block; font-weight: 600; }

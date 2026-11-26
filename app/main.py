@@ -4,9 +4,11 @@ from logging.handlers import RotatingFileHandler
 import httpx
 import os
 import re
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from pathlib import PurePosixPath
+from typing import Literal, get_args
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
@@ -18,11 +20,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from .pipeline import process, save_provider_response, Polza, ProcessingError
+from .external_folders import FolderError, download_file, normalize_folder_url, scan_folders
 from .store import Store
 
 
 logger = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
+MediaFormat = Literal["mp4", "webm", "mp3", "wav", "m4a", "flac", "ogg"]
+MEDIA_FORMATS = frozenset(get_args(MediaFormat))
 SUMMARY_SECTIONS = {
     "content": "Содержание встречи",
     "decisions": "Принятые решения",
@@ -41,6 +46,8 @@ class Settings(Form):
     stt_model: str = Field(min_length=1, max_length=200)
     review_model: str = Field(min_length=1, max_length=200)
     summary_model: str = Field(min_length=1, max_length=200)
+    google_folder_url: str | None = Field(default=None, max_length=2048)
+    yandex_folder_url: str | None = Field(default=None, max_length=2048)
 
 
 class ConnectionCheck(Form):
@@ -119,8 +126,68 @@ def create_app(data_dir: Path):
 
     @app.put("/api/settings")
     def save_settings(payload: Settings):
-        store.save_config(payload.model_dump(exclude_none=True))
+        values = payload.model_dump(exclude_none=True)
+        for provider, label in (("google", "Google Drive"), ("yandex", "Яндекс.Диска")):
+            field = provider + "_folder_url"
+            if field in values:
+                try:
+                    values[field] = normalize_folder_url(provider, values[field])
+                except ValueError:
+                    raise HTTPException(422, f"Укажите корректную публичную ссылку на папку {label}.") from None
+        store.save_config(values)
         return settings()
+
+    @app.get("/api/external-files")
+    async def external_files(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        config = await run_in_threadpool(store.config)
+        files, errors, sources = await scan_folders(config, MEDIA_FORMATS)
+        used = await run_in_threadpool(store.used_external_files)
+        available = [file for file in files if (file["provider"], file["id"]) not in used]
+        return {"files": sorted(available, key=lambda file: (file["provider"], file["path"].casefold())),
+                "errors": errors, "sources": sources}
+
+    @app.post("/api/external-files/{provider}/{file_id}", status_code=202)
+    async def import_external(provider: Literal["google", "yandex"], file_id: str, tasks: BackgroundTasks):
+        if not re.fullmatch(r"[A-Za-z0-9_:-]{1,200}", file_id):
+            raise HTTPException(400, "Некорректный идентификатор файла.")
+        config = await run_in_threadpool(store.config)
+        folder_url = config[provider + "_folder_url"]
+        if not folder_url:
+            raise HTTPException(409, "Сначала сохраните ссылку на эту папку в настройках.")
+        files, errors, _ = await scan_folders(config, MEDIA_FORMATS)
+        if provider in errors:
+            raise HTTPException(502, errors[provider])
+        selected = next((item for item in files if item["provider"] == provider and item["id"] == file_id), None)
+        if not selected:
+            raise HTTPException(404, "Файл больше не найден в папке или уже использован.")
+        if not config["api_key"]:
+            raise HTTPException(409, "Укажите API-ключ Polza.ai в настройках.")
+
+        extension = PurePosixPath(selected["name"]).suffix.lower().lstrip(".")
+        if extension not in MEDIA_FORMATS:
+            raise HTTPException(415, "Формат файла не поддерживается.")
+        meeting_id = str(uuid4())
+        source_url = folder_url if provider == "yandex" else f"https://drive.google.com/file/d/{file_id}/view"
+        try:
+            await run_in_threadpool(store.create_external, meeting_id, provider, file_id, source_url)
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Этот файл уже использован во встрече.") from None
+
+        media.mkdir(parents=True, exist_ok=True)
+        file_path = media / f"{meeting_id}.{extension}"
+        try:
+            async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+                await download_file(client, provider, folder_url, selected, file_path)
+            await run_in_threadpool(store.set_audio, meeting_id, file_path.name)
+        except (httpx.HTTPStatusError, httpx.RequestError, FolderError, OSError, KeyError, ValueError) as error:
+            logger.warning("meeting=%s external_import provider=%s reason=%s",
+                           meeting_id, provider, type(error).__name__)
+            file_path.unlink(missing_ok=True)
+            await run_in_threadpool(store.delete, meeting_id)
+            raise HTTPException(502, "Не удалось скачать файл из внешней папки.") from error
+        tasks.add_task(process, store, meeting_id, file_path, config)
+        return {"id": meeting_id}
 
     @app.post("/api/settings/check")
     def check_connection(payload: ConnectionCheck):
@@ -172,7 +239,7 @@ def create_app(data_dir: Path):
 
     @app.post("/api/meetings", status_code=202)
     @app.post("/api/meetings/{meeting_id}/video", status_code=202)
-    async def upload(request: Request, tasks: BackgroundTasks, format: Literal["mp4", "webm", "mp3", "wav", "m4a", "flac", "ogg"],
+    async def upload(request: Request, tasks: BackgroundTasks, format: MediaFormat,
                      meeting_id: UUID | None = None):
         if request.headers.get("content-type") != "application/octet-stream":
             raise HTTPException(415, "Ожидается аудио- или видеофайл.")

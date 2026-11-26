@@ -66,6 +66,7 @@ function show(next, id = null) {
   page = next;
   selected = id;
   navigation++;
+  if (page === "meetings") resetExternalFiles();
   notice();
   for (const name of pages) byId(name).hidden = name !== page;
   syncNavigation();
@@ -274,7 +275,7 @@ for (const name of ["prompts", "settings"]) {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const origin = navigation;
-    const button = form.querySelector("button");
+    const button = form.querySelector('button[type="submit"]');
     const data = Object.fromEntries(new FormData(form));
     if (name === "settings" && !data.api_key.trim()) delete data.api_key;
     button.disabled = true;
@@ -292,6 +293,71 @@ for (const name of ["prompts", "settings"]) {
   });
 }
 byId("new-meeting").addEventListener("click", () => { if (show("meetings")) byId("video").focus(); });
+
+function resetExternalFiles(message = "") {
+  byId("external-status").textContent = message;
+  for (const id of ["external-files", "external-errors"]) {
+    const list = byId(id);
+    list.replaceChildren();
+    list.hidden = true;
+  }
+}
+
+const diskLabels = { google: "Google Drive", yandex: "Яндекс.Диск" };
+byId("refresh-external").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const origin = navigation;
+  button.disabled = true;
+  resetExternalFiles("Получаем списки файлов…");
+  let createdMeeting = null;
+  try {
+    const result = await api("external-files");
+    if (origin !== navigation) return;
+    let message = `Доступно файлов: ${result.files.length}.`;
+    if (!result.sources.length) message = "Добавьте публичную ссылку на папку в настройках.";
+    else if (Object.keys(result.errors).length === result.sources.length) message = "Не удалось обновить список.";
+    else if (!result.files.length) message = "В доступных папках нет новых аудио или видео.";
+    byId("external-status").textContent = message;
+    const files = byId("external-files");
+    for (const file of result.files) {
+      const row = document.createElement("li");
+      const name = document.createElement("strong");
+      const source = document.createElement("small");
+      name.textContent = file.name;
+      source.textContent = diskLabels[file.provider] + (file.path === file.name ? "" : " · " + file.path);
+      const importButton = document.createElement("button");
+      importButton.type = "button";
+      importButton.textContent = "Создать встречу";
+      importButton.addEventListener("click", async () => {
+        importButton.disabled = true;
+        byId("external-status").textContent = "Скачиваем файл и запускаем обработку…";
+        try {
+          createdMeeting = await api("external-files/" + encodeURIComponent(file.provider) + "/" +
+            encodeURIComponent(file.id), { method: "POST" });
+          if (origin === navigation) await openMeeting(createdMeeting.id);
+        } catch (error) {
+          importButton.disabled = false;
+          if (origin === navigation) notice(error.message, true);
+        }
+      });
+      row.append(name, source, importButton);
+      files.append(row);
+    }
+    files.hidden = !files.childElementCount;
+    const errors = byId("external-errors");
+    for (const [provider, message] of Object.entries(result.errors)) {
+      const row = document.createElement("li");
+      row.textContent = diskLabels[provider] + " · " + message;
+      errors.append(row);
+    }
+    errors.hidden = !errors.childElementCount;
+  } catch (error) {
+    if (origin === navigation) resetExternalFiles(error.message);
+  } finally {
+    button.disabled = false;
+    if (createdMeeting) await refreshList();
+  }
+});
 for (const [zoneId, inputId, replacement] of [
   ["new-drop", "video", false], ["replace-drop", "replacement-video", true],
 ]) {
