@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "id": "lesson07-meeting",
+  "name": "Codex.Lesson07 — Анализатор встреч",
+  "image": "ghcr.io/alexisshvili24-lgtm/codex.lesson07/meeting-analyzer",
+  "runtime": "service",
+  "container_port": 8000,
+  "health": {
+    "type": "http",
+    "path": "/",
+    "timeout_seconds": 60
+  },
+  "resources": {
+    "memory_mib": 256,
+    "cpus": 0.5,
+    "pids": 64
+  },
+  "storage": {
+    "persistent": true,
+    "container_path": "/data"
+  },
+  "network": {
+    "needs_outbound": true,
+    "proxy_compatible": false
+  }
+}

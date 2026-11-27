@@ -52,4 +52,4 @@ jobs:
       - name: Build and publish image
         env:
           TAG: ${{ github.sha }}
-        run: docker buildx build --platform linux/amd64 --push --tag "ghcr.io/${GITHUB_REPOSITORY,,}:$TAG" .
+        run: docker buildx build --platform linux/amd64 --push --tag "ghcr.io/${GITHUB_REPOSITORY,,}:$TAG" --tag "ghcr.io/${GITHUB_REPOSITORY,,}/meeting-analyzer:$TAG" .
