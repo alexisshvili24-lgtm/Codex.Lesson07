@@ -1,0 +1,15 @@
+.git
+.venv
+.test-data
+.env
+data
+logs
+tools
+__pycache__
+*.py[cod]
+dobry-den.mp3
+scripts
+tests
+docs
+README.md
+PROJECT_MEMORY.md
