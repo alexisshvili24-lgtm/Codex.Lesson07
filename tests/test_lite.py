@@ -41,6 +41,145 @@ class LiteTests(unittest.TestCase):
         return self.client.post("/api/meetings", params={"format": format}, content=content,
                                 headers={"Content-Type": "application/octet-stream"})
 
+    def test_duplicate_upload_and_retry_after_failure(self):
+        self.set_key()
+        with patch("app.main.process") as processing:
+            first = self.upload(b"same bytes", "mp3")
+            self.assertEqual(first.status_code, 202)
+            duplicate = self.upload(b"same bytes", "wav")
+            self.assertEqual(duplicate.status_code, 200)
+            self.assertEqual(duplicate.json()["id"], first.json()["id"])
+            self.assertTrue(duplicate.json()["duplicate"])
+            self.assertEqual(processing.call_count, 1)
+            from app.store import Store
+            store = Store(self.directory / "meetings.sqlite3")
+            store.stage(first.json()["id"], "error", "failed")
+            retry = self.upload(b"same bytes", "mp3")
+            self.assertEqual(retry.status_code, 202)
+            self.assertEqual(processing.call_count, 2)
+
+    def test_atomic_duplicate_and_replacement_digest(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from uuid import uuid4
+        from app.store import Store
+        store = Store(self.directory / "meetings.sqlite3")
+        digest = "a" * 64
+        ids = [str(uuid4()), str(uuid4())]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda key: store.create_or_find(key, digest), ids))
+        self.assertEqual(sum(result is None for result in results), 1)
+        existing = next(result["id"] for result in results if result is not None)
+        store.finish(existing, SUMMARY)
+        self.assertTrue(store.begin_replacement(existing))
+        store.set_digest(existing, "b" * 64, True)
+        store.stage(existing, "ready", "failed")
+        self.assertEqual(store.get(existing)["source_sha256"], digest)
+        self.assertIsNone(store.get(existing)["pending_source_sha256"])
+        self.assertTrue(store.begin_replacement(existing))
+        store.set_digest(existing, "b" * 64, True)
+        store.finish_replacement(existing, "replacement.mp3", TRANSCRIPT, SUMMARY)
+        self.assertEqual(store.get(existing)["source_sha256"], "b" * 64)
+
+    def test_ready_duplicate_delete_and_edit_preserve_digest(self):
+        from app.store import Store
+        self.set_key()
+        store = Store(self.directory / "meetings.sqlite3")
+        with patch("app.main.process") as processing:
+            first = self.upload(b"unique test audio", "mp3")
+            identifier = first.json()["id"]
+            store.set_transcript(identifier, TRANSCRIPT)
+            store.finish(identifier, SUMMARY)
+            digest = store.get(identifier)["source_sha256"]
+            duplicate = self.upload(b"unique test audio", "wav")
+            self.assertEqual(duplicate.status_code, 200)
+            self.assertEqual(duplicate.json()["id"], identifier)
+            self.assertTrue(duplicate.json()["has_result"])
+            self.assertEqual(processing.call_count, 1)
+            with patch.object(Polza, "summarize", return_value=SUMMARY):
+                edited = self.client.post(f"/api/meetings/{identifier}/transcript",
+                                          json={"original": TRANSCRIPT, "transcript": "исправлено"})
+            self.assertEqual(edited.status_code, 200)
+            self.assertEqual(store.get(identifier)["source_sha256"], digest)
+            self.assertEqual(self.client.delete(f"/api/meetings/{identifier}").status_code, 204)
+            self.assertEqual(self.upload(b"unique test audio", "mp3").status_code, 202)
+            self.assertEqual(processing.call_count, 2)
+
+    def test_concurrent_http_uploads_create_only_one_meeting(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.set_key()
+        headers = {"Content-Type": "application/octet-stream"}
+        with patch("app.main.process") as processing:
+            def upload_one(_):
+                return self.client.post("/api/meetings?format=mp3", content=b"concurrent",
+                                        headers=headers)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(upload_one, range(2)))
+            self.assertEqual(sorted(response.status_code for response in responses), [200, 202])
+            self.assertEqual(responses[0].json()["id"], responses[1].json()["id"])
+            self.assertEqual(processing.call_count, 1)
+            self.assertEqual(len(self.client.get("/api/meetings").json()), 1)
+
+    def test_dashboard_fields_and_stage_changes(self):
+        from uuid import uuid4
+        from app.store import Store
+        store = Store(self.directory / "meetings.sqlite3")
+        identifier = str(uuid4())
+        store.create(identifier)
+        for status in ("upload", "extract", "transcribe", "summary"):
+            store.stage(identifier, status)
+            response = self.client.get("/api/meetings")
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            row = next(row for row in response.json() if row["id"] == identifier)
+            self.assertEqual(row["status"], status)
+            self.assertEqual(row["source"], "upload")
+            self.assertTrue(row["created_at"].endswith("Z"))
+            self.assertIsNone(row["summary_excerpt"])
+        store.finish(identifier, SUMMARY)
+        row = next(row for row in self.client.get("/api/meetings").json() if row["id"] == identifier)
+        self.assertEqual(row["status"], "ready")
+        self.assertEqual(row["summary_excerpt"], SUMMARY["content"])
+
+    def test_legacy_migration_preserves_results_and_recovers_known_audio(self):
+        import hashlib
+        import sqlite3
+        from uuid import uuid4
+        from app.store import Store
+        directory = self.directory / "legacy"
+        directory.mkdir()
+        media = directory / "media"
+        media.mkdir()
+        audio_id, mp3_id, interrupted_id = (str(uuid4()) for _ in range(3))
+        (media / "saved.wav").write_bytes(b"original audio")
+        (media / "ambiguous.mp3").write_bytes(b"audio")
+        db_path = directory / "meetings.sqlite3"
+        with sqlite3.connect(db_path) as db:
+            db.executescript("""
+                CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'upload', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    status TEXT NOT NULL, error TEXT, audio TEXT, transcript TEXT, summary TEXT,
+                    renamed INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE meeting_external_files (meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+                    provider TEXT NOT NULL, file_id TEXT NOT NULL, source_url TEXT NOT NULL,
+                    UNIQUE(provider, file_id));
+            """)
+            db.executemany("INSERT INTO meetings(id,title,status,audio,summary) VALUES(?,?,?,?,?)", [
+                (audio_id, "Audio", "ready", "saved.wav", json.dumps(SUMMARY)),
+                (mp3_id, "MP3", "ready", "ambiguous.mp3", json.dumps(SUMMARY)),
+                (interrupted_id, "Cloud", "upload", None, None),
+            ])
+            db.execute("INSERT INTO meeting_external_files VALUES(?,?,?,?)",
+                       (interrupted_id, "yandex", "id", "url"))
+        db.close()
+        store = Store(db_path)
+        store.initialize()
+        store.initialize()
+        self.assertEqual(store.get(audio_id)["source_sha256"], hashlib.sha256(b"original audio").hexdigest())
+        self.assertIsNone(store.get(mp3_id)["source_sha256"])
+        self.assertEqual(store.get(interrupted_id)["source"], "cloud")
+        self.assertEqual(store.get(interrupted_id)["status"], "error")
+        self.assertEqual(store.used_external_files(), set())
+        self.assertEqual(store.get(audio_id)["summary"], SUMMARY)
+
     def test_home_configuration_and_restart(self):
         self.assertIn("Новая встреча", self.client.get("/").text)
         self.assertEqual(self.client.get("/api/meetings").json(), [])
@@ -287,7 +426,7 @@ class LiteTests(unittest.TestCase):
             for duration in (1, 301):
                 identifier = self.upload(sample("mp4", duration)).json()["id"]
                 self.assertEqual(self.client.get(f"/api/meetings/{identifier}").json()["status"], "ready")
-            for content in (b"not video", webm):
+            for content in (b"not video", webm + b"new"):
                 bad = self.upload(content).json()["id"]
                 result = self.client.get(f"/api/meetings/{bad}").json()
                 self.assertEqual(result["status"], "error")
@@ -318,7 +457,7 @@ class LiteTests(unittest.TestCase):
             self.assertFalse((self.directory / "media" / (ready_ids[0] + ".mp3")).exists())
             self.assertEqual(len(list((self.directory / "media").glob(ready_ids[0] + "_*.mp3"))), 1)
             summary = {**SUMMARY, "tasks": "invalid"}
-            bad = self.upload(mp4).json()["id"]
+            bad = self.upload(mp4 + b"new").json()["id"]
             result = self.client.get(f"/api/meetings/{bad}").json()
             self.assertEqual(result["status"], "error")
             self.assertIsNone(result["summary"])

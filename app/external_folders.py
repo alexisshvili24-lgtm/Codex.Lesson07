@@ -164,7 +164,7 @@ async def download_file(client, provider, folder_url, file, destination):
             raise FolderError("Диск вернул страницу подтверждения вместо файла.")
         with destination.open("xb") as output:
             async for chunk in response.aiter_bytes():
-                output.write(chunk)
+                await asyncio.to_thread(output.write, chunk)
     if destination.stat().st_size == 0:
         destination.unlink(missing_ok=True)
         raise FolderError("Диск вернул пустой файл.")

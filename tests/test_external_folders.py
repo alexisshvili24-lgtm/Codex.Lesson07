@@ -12,6 +12,114 @@ from app.store import Store
 
 
 class ExternalFoldersTests(unittest.IsolatedAsyncioTestCase):
+    async def test_response_precedes_cloud_download_completion(self):
+        import asyncio
+        import json
+        with TemporaryDirectory(dir=".") as directory:
+            data = Path(directory)
+            (data / "media").mkdir()
+            store = Store(data / "meetings.sqlite3")
+            store.initialize()
+            store.save_config({"api_key": "test-key", "yandex_folder_url": "https://disk.yandex.ru/d/share"})
+            app = create_app(data)
+            started, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            messages = []
+            async def download(_, __, ___, ____, path):
+                started.set()
+                await release.wait()
+                path.write_bytes(b"audio")
+            async def send(message):
+                messages.append(message)
+                if message["type"] == "http.response.body" and not message.get("more_body", False):
+                    completed.set()
+            async def receive():
+                await asyncio.Future()
+            scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                     "method": "POST", "scheme": "http", "path": "/api/external-files/yandex/rid:123",
+                     "raw_path": b"/api/external-files/yandex/rid:123", "query_string": b"",
+                     "headers": [], "server": ("test", 80), "client": ("test", 1234), "root_path": ""}
+            with patch("app.main.scan_folders", new=AsyncMock(return_value=(
+                    [{"provider": "yandex", "id": "rid:123", "name": "recording.mp3", "path": "recording.mp3"}],
+                    {}, ["yandex"]))), patch("app.main.download_file", side_effect=download), patch("app.main.process"):
+                task = asyncio.create_task(app(scope, receive, send))
+                try:
+                    await asyncio.wait_for(completed.wait(), 5)
+                    await asyncio.wait_for(started.wait(), 5)
+                    body = b"".join(message.get("body", b"") for message in messages if message["type"] == "http.response.body")
+                    meeting_id = json.loads(body)["id"]
+                    self.assertEqual(store.get(meeting_id)["status"], "upload")
+                    self.assertFalse(task.done())
+                finally:
+                    release.set()
+                    await asyncio.wait_for(task, 5)
+
+    def test_failed_download_keeps_meeting_and_releases_file(self):
+        with TemporaryDirectory(dir=".") as directory:
+            data = Path(directory)
+            app = create_app(data)
+            with patch("app.main.scan_folders", new=AsyncMock(return_value=(
+                    [{"provider": "yandex", "id": "rid:123", "name": "recording.mp3", "path": "recording.mp3"}],
+                    {}, ["yandex"]))), patch("app.main.download_file", new=AsyncMock(side_effect=OSError("failed"))):
+                with TestClient(app) as client:
+                    settings = client.get("/api/settings").json()
+                    settings.pop("cost")
+                    settings.pop("has_api_key")
+                    settings.update(api_key="test-key", yandex_folder_url="https://disk.yandex.ru/d/share")
+                    client.put("/api/settings", json=settings)
+                    response = client.post("/api/external-files/yandex/rid:123")
+                    self.assertEqual(response.status_code, 202)
+                    meeting = client.get("/api/meetings/" + response.json()["id"]).json()
+                    self.assertEqual(meeting["status"], "error")
+                    self.assertEqual(meeting["source"], "cloud")
+                    self.assertEqual(Store(data / "meetings.sqlite3").used_external_files(), set())
+
+    def test_cloud_hash_matches_manual_upload(self):
+        with TemporaryDirectory(dir=".") as directory:
+            data = Path(directory)
+            app = create_app(data)
+            with patch("app.main.scan_folders", new=AsyncMock(return_value=(
+                    [{"provider": "yandex", "id": "rid:123", "name": "recording.mp3", "path": "recording.mp3"}],
+                    {}, ["yandex"]))), \
+                 patch("app.main.download_file", new=AsyncMock(side_effect=lambda _, __, ___, ____, path: path.write_bytes(b"audio"))), \
+                 patch("app.main.process") as processing:
+                with TestClient(app) as client:
+                    settings = client.get("/api/settings").json()
+                    settings.pop("cost")
+                    settings.pop("has_api_key")
+                    settings.update(api_key="test-key", yandex_folder_url="https://disk.yandex.ru/d/share")
+                    client.put("/api/settings", json=settings)
+                    response = client.post("/api/external-files/yandex/rid:123")
+                    meeting_id = response.json()["id"]
+                    duplicate = client.post("/api/meetings?format=mp3", content=b"audio",
+                                            headers={"Content-Type": "application/octet-stream"})
+                    self.assertEqual(duplicate.status_code, 200)
+                    self.assertEqual(duplicate.json()["id"], meeting_id)
+                    self.assertEqual(processing.call_count, 1)
+                    meeting = client.get("/api/meetings/" + meeting_id).json()
+                    self.assertEqual(meeting["source"], "cloud")
+
+    def test_cloud_processing_failure_releases_file_for_retry(self):
+        with TemporaryDirectory(dir=".") as directory:
+            data = Path(directory)
+            app = create_app(data)
+            files = [{"provider": "yandex", "id": "rid:123", "name": "recording.mp3", "path": "recording.mp3"}]
+            def fail_processing(store, meeting_id, path, config):
+                store.stage(meeting_id, "error", "Ошибка распознавания")
+            with patch("app.main.scan_folders", new=AsyncMock(return_value=(files, {}, ["yandex"]))), \
+                 patch("app.main.download_file", new=AsyncMock(side_effect=lambda _, __, ___, ____, path: path.write_bytes(b"audio"))), \
+                 patch("app.main.process", side_effect=fail_processing):
+                with TestClient(app) as client:
+                    settings = client.get("/api/settings").json()
+                    settings.pop("cost")
+                    settings.pop("has_api_key")
+                    settings.update(api_key="test-key", yandex_folder_url="https://disk.yandex.ru/d/share")
+                    client.put("/api/settings", json=settings)
+                    meeting_id = client.post("/api/external-files/yandex/rid:123").json()["id"]
+                    meeting = client.get("/api/meetings/" + meeting_id).json()
+                    self.assertEqual(meeting["status"], "error")
+                    self.assertIn("Ошибка распознавания", meeting["error"])
+                    self.assertEqual(client.get("/api/external-files").json()["files"], files)
+
     async def test_refresh_filters_used_ids_and_keeps_available_provider(self):
         with TemporaryDirectory(dir=".") as directory:
             data = Path(directory)
@@ -95,7 +203,7 @@ class ExternalFoldersTests(unittest.IsolatedAsyncioTestCase):
                     [{"provider": "yandex", "id": "rid:123", "name": "recording.mp3", "path": "recording.mp3"}],
                     {}, ["yandex"]))) as scan, \
                  patch("app.main.download_file", new=AsyncMock(side_effect=lambda _, __, ___, ____, path: path.write_bytes(b"audio"))), \
-                 patch("app.main.process"):
+                 patch("app.main.process", side_effect=lambda store, meeting_id, path, config: store.set_audio(meeting_id, path.name)):
                 with TestClient(app) as client:
                     settings = client.get("/api/settings").json()
                     settings.pop("cost")

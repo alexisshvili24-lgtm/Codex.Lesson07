@@ -1,4 +1,5 @@
 import logging
+import hashlib
 from logging.handlers import RotatingFileHandler
 
 import httpx
@@ -28,6 +29,16 @@ logger = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
 MediaFormat = Literal["mp4", "webm", "mp3", "wav", "m4a", "flac", "ogg"]
 MEDIA_FORMATS = frozenset(get_args(MediaFormat))
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 SUMMARY_SECTIONS = {
     "content": "Содержание встречи",
     "decisions": "Принятые решения",
@@ -102,6 +113,13 @@ def create_app(data_dir: Path):
     app = FastAPI(lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+    @app.middleware("http")
+    async def no_cache_meetings(request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/meetings"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, error: RequestValidationError):
         # Validation payloads can include the submitted API key.
@@ -174,19 +192,19 @@ def create_app(data_dir: Path):
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Этот файл уже использован во встрече.") from None
 
-        media.mkdir(parents=True, exist_ok=True)
         file_path = media / f"{meeting_id}.{extension}"
-        try:
-            async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-                await download_file(client, provider, folder_url, selected, file_path)
-            await run_in_threadpool(store.set_audio, meeting_id, file_path.name)
-        except (httpx.HTTPStatusError, httpx.RequestError, FolderError, OSError, KeyError, ValueError) as error:
-            logger.warning("meeting=%s external_import provider=%s reason=%s",
-                           meeting_id, provider, type(error).__name__)
-            file_path.unlink(missing_ok=True)
-            await run_in_threadpool(store.delete, meeting_id)
-            raise HTTPException(502, "Не удалось скачать файл из внешней папки.") from error
-        tasks.add_task(process, store, meeting_id, file_path, config)
+        async def download_and_process():
+            try:
+                async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+                    await download_file(client, provider, folder_url, selected, file_path)
+                digest = await run_in_threadpool(file_digest, file_path)
+                await run_in_threadpool(store.set_digest, meeting_id, digest)
+                await run_in_threadpool(process, store, meeting_id, file_path, config)
+            except Exception:
+                logger.exception("meeting=%s external import failed", meeting_id)
+                file_path.unlink(missing_ok=True)
+                await run_in_threadpool(store.fail_external, meeting_id, "Не удалось скачать файл из внешней папки.")
+        tasks.add_task(download_and_process)
         return {"id": meeting_id}
 
     @app.post("/api/settings/check")
@@ -253,17 +271,24 @@ def create_app(data_dir: Path):
             find(meeting_id)
             if not await run_in_threadpool(store.begin_replacement, meeting_id):
                 raise HTTPException(409, "Заменить видео можно у готовой встречи.")
-        else:
-            await run_in_threadpool(store.create, meeting_id)
         try:
             size = 0
+            digest = hashlib.sha256()
             with video.open("xb") as stream:
                 async for chunk in request.stream():
                     size += len(chunk)
                     if chunk:
+                        digest.update(chunk)
                         await run_in_threadpool(stream.write, chunk)
             if not size:
                 raise HTTPException(400, "Видеофайл пуст.")
+            if replacement:
+                await run_in_threadpool(store.set_digest, meeting_id, digest.hexdigest(), True)
+            else:
+                duplicate = await run_in_threadpool(store.create_or_find, meeting_id, digest.hexdigest())
+                if duplicate:
+                    video.unlink(missing_ok=True)
+                    return JSONResponse(duplicate, status_code=200)
         except Exception as error:
             message = error.detail if isinstance(error, HTTPException) else "Загрузка видео прервана."
             logger.warning("meeting=%s stage=upload error=%s", meeting_id, type(error).__name__)
@@ -280,7 +305,8 @@ def create_app(data_dir: Path):
     @app.get("/api/meetings/{meeting_id}")
     def meeting(meeting_id: UUID):
         result = find(str(meeting_id))
-        return {**{key: result[key] for key in ("id", "title", "status", "error", "transcript", "summary")},
+        return {**{key: result[key] for key in ("id", "title", "status", "error", "transcript", "summary", "source")},
+                "created_at": result["created_at"].replace(" ", "T") + "Z",
                 "audio_version": result["audio"], "cost": store.costs(str(meeting_id))}
 
     def meeting_provider(key):
@@ -353,8 +379,10 @@ def create_app(data_dir: Path):
     @app.delete("/api/meetings/{meeting_id}", status_code=204)
     def delete(meeting_id: UUID):
         key = str(meeting_id)
-        result = find(key)
-        if result["status"] not in ("ready", "error"):
+        result = store.delete(key)
+        if result is None:
+            raise HTTPException(404, "Встреча не найдена.")
+        if result is False:
             raise HTTPException(409, "Дождитесь окончания обработки встречи.")
         try:
             if result["audio"]:
@@ -363,8 +391,6 @@ def create_app(data_dir: Path):
                 (media / f"{key}.{suffix}").unlink(missing_ok=True)
         except OSError as error:
             logger.exception("meeting=%s operation=delete_media", key)
-            raise HTTPException(500, "Не удалось удалить файлы встречи.") from error
-        store.delete(key)
         return Response(status_code=204)
 
     @app.get("/api/meetings/{meeting_id}/export/{kind}")

@@ -1,8 +1,8 @@
 const byId = (id) => document.getElementById(id);
 const pages = ["meetings", "meeting", "prompts", "settings"];
 const statusLabels = {
-  upload: "Загрузка", extract: "Извлечение аудио", transcribe: "Распознавание речи",
-  summary: "Создание конспекта", ready: "Готово", error: "Ошибка",
+  upload: "Получение файла", extract: "Извлечение аудио", transcribe: "Распознавание речи",
+  summary: "AI-анализ", ready: "Готово", error: "Ошибка",
 };
 const summaryLabels = {
   content: "Содержание встречи", decisions: "Принятые решения",
@@ -65,6 +65,10 @@ function show(next, id = null) {
   }
   page = next;
   selected = id;
+  const url = new URL(window.location.href);
+  if (next === "meeting" && id) url.searchParams.set("meeting", id);
+  else url.searchParams.delete("meeting");
+  history.replaceState(null, "", url);
   navigation++;
   if (page === "meetings") resetExternalFiles();
   notice();
@@ -98,7 +102,18 @@ async function refreshList() {
     const open = document.createElement("button");
     open.className = "nav-button";
     open.dataset.meeting = meeting.id;
-    open.textContent = meeting.title;
+    const title = document.createElement("strong");
+    title.textContent = meeting.title;
+    const info = document.createElement("small");
+    const date = new Date(meeting.created_at);
+    info.textContent = (meeting.source === "cloud" ? "Из облака" : "Загружено вручную") +
+      " · " + date.toLocaleString("ru-RU") + " · " + (statusLabels[meeting.status] || meeting.status);
+    open.append(title, info);
+    if (meeting.summary_excerpt) {
+      const excerpt = document.createElement("small");
+      excerpt.textContent = meeting.summary_excerpt;
+      open.append(excerpt);
+    }
     open.title = meeting.title;
     open.addEventListener("click", () => openMeeting(meeting.id, meeting.title).catch(report));
     row.append(open, rowAction("✎", "Переименовать: " + meeting.title, async () => {
@@ -137,9 +152,11 @@ async function refreshMeeting(id) {
   const meeting = await api("meetings/" + id);
   if (selected !== id || request !== meetingRequest) return;
   byId("meeting-title").textContent = meeting.title;
+  byId("meeting-info").textContent = (meeting.source === "cloud" ? "Из облака" : "Загружено вручную") +
+    " · " + new Date(meeting.created_at).toLocaleString("ru-RU");
   byId("meeting-cost").textContent = "Стоимость встречи  " + formatCost(meeting.cost);
   const status = byId("meeting-status");
-  const label = meeting.error ? "Ошибка · " + meeting.error : statusLabels[meeting.status];
+  const label = (statusLabels[meeting.status] || meeting.status) + (meeting.error ? " · " + meeting.error : "");
   if (status.textContent !== label) status.textContent = label;
   status.classList.toggle("error", meeting.status === "error");
   byId("replace-drop").hidden = meeting.status !== "ready";
@@ -227,7 +244,7 @@ async function upload(file, input, replacementId = null) {
   const format = file.name.split(".").pop()?.toLowerCase();
   const origin = navigation;
   uploading = input.disabled = true;
-  notice("Загрузка файла…");
+  notice("Получение файла…");
   try {
     if (!["mp4", "webm", "mp3", "wav", "m4a", "flac", "ogg"].includes(format)) throw new Error("Выберите аудио- или видеофайл поддерживаемого формата.");
     const result = await api((replacementId ? "meetings/" + replacementId + "/video" : "meetings") + "?format=" + format, {
@@ -235,7 +252,14 @@ async function upload(file, input, replacementId = null) {
     });
     if (navigation === origin) {
       if (replacementId) dirtyTranscript = false;
-      await openMeeting(result.id);
+      if (result.duplicate) {
+        notice("Файл уже связан со встречей «" + result.title + "».");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = result.has_result ? "Открыть результат" : "Открыть встречу";
+        button.onclick = () => openMeeting(result.id, result.title).catch(report);
+        byId("notice").append(" ", button);
+      } else await openMeeting(result.id);
     }
   } catch (error) {
     if (navigation === origin) report(error);
@@ -334,6 +358,7 @@ byId("refresh-external").addEventListener("click", async (event) => {
         try {
           createdMeeting = await api("external-files/" + encodeURIComponent(file.provider) + "/" +
             encodeURIComponent(file.id), { method: "POST" });
+          await refreshList();
           if (origin === navigation) await openMeeting(createdMeeting.id);
         } catch (error) {
           importButton.disabled = false;
@@ -381,12 +406,14 @@ for (const button of document.querySelectorAll("[data-page]")) {
   });
 }
 refreshList().catch(report);
+const initialMeeting = new URL(window.location.href).searchParams.get("meeting");
+if (initialMeeting) openMeeting(initialMeeting).catch(error => { show("meetings"); report(error); });
 setInterval(async () => {
   if (polling) return;
   polling = true;
   try {
     await refreshList();
-    if (selected && activeMeeting) await updateMeeting(selected);
+    if (selected) await updateMeeting(selected);
   } catch (error) {
     if (!byId("notice").textContent) report(error);
   } finally {
