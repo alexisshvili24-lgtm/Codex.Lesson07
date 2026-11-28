@@ -1,3 +1,4 @@
 GitHub connector test
-step=first_update
-iteration=1
+step=second_update
+iteration=2
+status=success
